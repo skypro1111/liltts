@@ -1,0 +1,9 @@
+local/
+__pycache__/
+*.egg-info/
+.venv/
+.pytest_cache/
+build/
+dist/
+web/vendor/
+web/model/

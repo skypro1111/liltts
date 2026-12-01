@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "liltts"
+version = "0.1.0"
+description = "Ukrainian text-to-speech: inference, ONNX export, web export, data preparation and training"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = ["torch>=2.9", "numpy", "soundfile", "num2words", "ukrainian-word-stress"]
+
+[project.optional-dependencies]
+export = ["onnx", "onnxruntime"]
+# Preparing training data. librosa is pinned: its pitch tracker decides stored pitch and voicing,
+# and the existing data were made with this version. torchaudio must match the installed torch.
+data = ["librosa==0.11.0", "scipy", "pyarrow", "torchaudio", "transformers"]
+evaluation = ["librosa==0.11.0", "scipy", "faster-whisper", "jiwer"]
+# Training the mel and wave stages (scripts/): discriminators, losses and the 100-band mel input.
+vocoder = ["vocos"]
+test = ["pytest", "onnx", "onnxruntime", "librosa==0.11.0", "scipy", "pyarrow", "torchaudio", "transformers", "jiwer"]
+
+[project.scripts]
+liltts = "liltts.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

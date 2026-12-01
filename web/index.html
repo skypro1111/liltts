@@ -1,0 +1,724 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Український синтез мовлення з емоціями</title>
+<meta name="description" content="Синтез мовлення українською з емоціями та сміхом. Модель працює просто у вашому браузері: текст нікуди не надсилається.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%232a44c7'/%3E%3Cg fill='%23ffffff'%3E%3Crect x='6.75' y='13' width='2.5' height='6'/%3E%3Crect x='11' y='9' width='2.5' height='14'/%3E%3Crect x='15.25' y='11' width='2.5' height='10'/%3E%3Crect x='19.5' y='7' width='2.5' height='18'/%3E%3Crect x='23.75' y='13' width='2.5' height='6'/%3E%3C/g%3E%3C/svg%3E">
+<style>
+/* Every colour of the page is one of these; the dark scheme only redefines them. */
+:root {
+  color-scheme: light dark;
+  --page: #eef1f5;           /* behind everything */
+  --surface: #ffffff;        /* the panels */
+  --field: #e8ecf2;          /* the text field, choice tiles, tracks */
+  --line: #d2d8e1;           /* hairlines */
+  --edge: #77818f;           /* outlines of controls */
+  --ink: #12161c;
+  --muted: #525c6b;
+  --accent: #2a44c7;         /* the main button, and focus */
+  --accent-deep: #1e339c;
+  --on-accent: #ffffff;
+  --good: #17734a;           /* a finished loading stage */
+  --shade: rgba(20, 30, 50, 0.13);
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #0f1216;
+    --surface: #181c23;
+    --field: #232935;
+    --line: #2e3642;
+    --edge: #808a99;
+    --ink: #e8ecf2;
+    --muted: #a3acba;
+    --accent: #9fb2ff;
+    --accent-deep: #bcc9ff;
+    --on-accent: #0c1433;
+    --good: #6fd3a3;
+    --shade: rgba(0, 0, 0, 0.45);
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font: 16px/1.5 var(--sans);
+}
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; }
+
+.page {
+  max-width: 44rem;
+  margin: 0 auto;
+  padding: clamp(1.75rem, 6vw, 4rem) clamp(1rem, 4vw, 1.5rem) 3.5rem;
+}
+.page > * { animation: appear 0.4s ease-out both; }
+@keyframes appear { from { opacity: 0; } }
+
+/* --- header --- */
+.intro svg { display: block; width: 2.5rem; height: 1.75rem; margin-bottom: 1rem; color: var(--ink); }
+h1 {
+  margin: 0;
+  font: 750 clamp(1.7rem, 5.6vw, 2.6rem)/1.12 var(--sans);
+  letter-spacing: -0.03em;
+}
+h1 span { font-size: 0.66em; font-weight: 300; letter-spacing: -0.01em; white-space: nowrap; color: var(--muted); }
+.intro p { max-width: 36rem; margin: 0.9rem 0 0; color: var(--muted); }
+.intro strong { font-weight: 600; color: var(--ink); }
+
+/* --- the panel with the text and the controls: a raised sheet, no outline --- */
+.card, .result {
+  background: var(--surface);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px var(--shade), 0 16px 36px -20px var(--shade);
+}
+.card { margin-top: 1.75rem; padding: 1.25rem; }
+textarea {
+  display: block;
+  width: 100%;
+  min-height: 10rem;
+  padding: 0.95rem 1.05rem;
+  border: 0;
+  border-radius: 8px;
+  background: var(--field);
+  font-size: 1.125rem;
+  line-height: 1.55;
+  resize: vertical;
+}
+textarea:focus-visible { outline-offset: 0; }
+
+.helper { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.9rem; margin-top: 0.7rem; }
+.helper span { flex: 1 1 15rem; font-size: 0.84rem; line-height: 1.4; color: var(--muted); }
+
+/* A row of buttons under its label. */
+.row { display: flex; flex-wrap: wrap; gap: 0.375rem; margin-top: 1.15rem; }
+.row > span { flex: 0 0 100%; margin-bottom: 0.1rem; }
+.row > span, .controls label, dt { font-size: 0.8rem; font-weight: 600; color: var(--muted); }
+.row > button, #mark, #tempo, #tempo-insert {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.375rem;
+  padding: 0 0.8rem;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 0.92rem;
+  white-space: nowrap;
+  transition: background-color 0.15s, box-shadow 0.15s;
+}
+.row > button:hover:enabled, #mark:hover, #tempo:hover, #tempo-insert:hover { box-shadow: inset 0 0 0 1px var(--edge); }
+.row > button:disabled { color: var(--muted); opacity: 0.55; }
+#mark, #tempo, #tempo-insert { box-shadow: inset 0 0 0 1px var(--edge); font-size: 0.88rem; }
+#tempo[aria-expanded="true"] { box-shadow: inset 0 0 0 2px var(--ink); }
+/* The panel of the speed tag: its slider, the button that writes the tag, and what it does. */
+.tempo { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 0.9rem; margin-top: 0.7rem; padding: 0.7rem 0.8rem;
+         border-radius: 6px; box-shadow: inset 0 0 0 1px var(--line); }
+.tempo[hidden] { display: none; }
+.tempo .slider label { font-size: 0.8rem; font-weight: 600; color: var(--muted); }
+.tempo span { flex: 1 1 15rem; font-size: 0.84rem; line-height: 1.4; color: var(--muted); }
+/* A choice is a filled tile with a small box that fills when it is chosen, and the chosen tile gets a frame:
+   the state does not hang on colour alone. */
+.row > button[aria-pressed] { background: var(--field); box-shadow: none; }
+.row > button[aria-pressed]:hover:enabled { box-shadow: inset 0 0 0 1px var(--edge); }
+.row > button[aria-pressed]::before {
+  content: "";
+  width: 0.5rem;
+  height: 0.5rem;
+  border: 1.5px solid currentColor;
+  border-radius: 2px;
+  opacity: 0.5;
+}
+.row > button[aria-pressed="true"], .row > button[aria-pressed="true"]:hover:enabled {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 2px var(--ink);
+}
+.row > button[aria-pressed="true"]::before { background: currentColor; opacity: 1; }
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.9rem 1.6rem;
+  margin: 1.25rem -1.25rem -1.25rem;
+  padding: 1rem 1.25rem 1.2rem;
+  border-top: 1px solid var(--line);
+}
+.slider { display: grid; grid-template-columns: 1fr auto; align-items: baseline; flex: 1 1 11rem; max-width: 15rem; }
+.slider output { font: 0.82rem var(--mono); color: var(--muted); }
+.slider input { grid-column: 1 / -1; width: 100%; height: 2rem; margin: 0; accent-color: var(--ink); }
+.slider input:disabled { opacity: 0.45; }
+#speak {
+  min-width: 10rem;
+  min-height: 3rem;
+  margin-left: auto;
+  padding: 0 1.6rem;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 1.02rem;
+  font-weight: 650;
+  transition: background-color 0.15s;
+}
+#speak:hover:enabled { background: var(--accent-deep); }
+#speak:disabled { background: var(--field); color: var(--muted); }
+
+/* --- status and loading stages --- */
+.state { margin-top: 1.1rem; padding: 0 0.25rem; }
+#status { min-height: 1.5em; margin: 0; font-size: 0.95rem; }
+.track { display: block; height: 4px; overflow: hidden; border-radius: 1px; background: var(--line); }
+.track > * { display: block; width: 0; height: 100%; background: var(--ink); transition: width 0.2s; }
+#bar { margin-top: 0.5rem; }
+#stages { display: grid; gap: 0.1rem; margin: 0.8rem 0 0; padding: 0; list-style: none; font-size: 0.86rem; color: var(--muted); }
+#stages li {
+  display: grid;
+  grid-template-columns: 1.15rem 10.5rem minmax(2rem, 1fr) 11.5rem;
+  align-items: center;
+  column-gap: 0.5rem;
+  min-height: 1.9rem;
+}
+#stages li > * { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#stages li > :first-child { font-family: var(--mono); }
+#stages li > :last-child { text-align: right; font-variant-numeric: tabular-nums; }
+#stages .run { color: var(--ink); }
+#stages .done > :first-child { color: var(--good); }
+#stages .track > * { background: var(--muted); }
+#stages .run .busy { width: 34%; animation: sweep 1.3s ease-in-out infinite; }
+#stages .done .track > * { width: 100%; background: var(--good); }
+@keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+
+/* --- the result: a second, quieter sheet --- */
+.result { margin-top: 1.4rem; padding: 1.1rem 1.25rem 0.9rem; }
+.playback { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1.2rem; }
+audio { flex: 1 1 17rem; min-width: 0; width: 100%; height: 2.5rem; }
+#download {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.5rem;
+  color: var(--ink);
+  font-size: 0.94rem;
+  text-decoration: underline;
+  text-decoration-color: var(--edge);
+  text-underline-offset: 0.2em;
+}
+#download:hover { text-decoration-color: currentColor; }
+dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.9rem 1.2rem; margin: 1.1rem 0 0; }
+dt { font-size: 0.76rem; }
+dd { margin: 0.15rem 0 0; font: 0.9rem var(--mono); }
+details { margin-top: 0.8rem; }
+summary { padding: 0.55rem 0; font-size: 0.88rem; color: var(--muted); cursor: pointer; }
+summary:hover { color: var(--ink); }
+pre {
+  max-height: 17rem;
+  margin: 0.2rem 0 0.4rem;
+  padding: 0.85rem 1rem;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--field);
+  font: 0.82rem/1.7 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* --- facts and notes --- */
+.facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem 1.25rem; margin-top: 2.4rem; }
+.facts div { padding-left: 0.9rem; border-left: 2px solid var(--line); }
+.facts b { display: block; font: 500 1.45rem/1.25 var(--mono); letter-spacing: -0.03em; white-space: nowrap; }
+.facts span { display: block; margin-top: 0.2rem; font-size: 0.84rem; line-height: 1.4; color: var(--muted); }
+footer { max-width: 40rem; margin-top: 2rem; font-size: 0.88rem; color: var(--muted); }
+footer p { margin: 0 0 0.75rem; }
+footer a { color: var(--accent); }
+code { padding: 0.1em 0.36em; border-radius: 4px; background: var(--surface); box-shadow: 0 0 0 1px var(--line); color: var(--ink);
+       font: 0.92em var(--mono); white-space: nowrap; }
+
+@media (max-width: 40rem) {
+  .card { padding: 1rem; }
+  textarea { min-height: 11rem; padding: 0.85rem 0.9rem; font-size: 1.0625rem; }
+  .controls { margin: 1.1rem -1rem -1rem; padding: 0.9rem 1rem 1rem; }
+  .slider { flex-basis: 100%; max-width: none; }
+  #speak { flex: 1 0 100%; margin-left: 0; }
+  #stages li { grid-template-columns: 1.15rem minmax(0, 1fr) auto; row-gap: 0.2rem; padding: 0.3rem 0; }
+  #stages .track { grid-area: 2 / 1 / 3 / -1; }
+  .result { padding: 1rem 1rem 0.8rem; }
+  dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .facts { grid-template-columns: 1fr; gap: 0.75rem; }
+  .facts div { display: flex; align-items: baseline; gap: 0.9rem; }
+  .facts b { flex: 0 0 8.4rem; font-size: 1.25rem; }
+  .facts span { margin: 0; }
+}
+/* Fingers need more room than a pointer. */
+@media (pointer: coarse) {
+  .row > button, #mark { min-height: 2.75rem; padding: 0 0.95rem; }
+  .slider input { height: 2.75rem; }
+  summary { padding: 0.75rem 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  #stages .run .busy { width: 100%; opacity: 0.4; }
+}
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="intro">
+    <svg viewBox="0 0 30 21" aria-hidden="true" fill="currentColor"><rect x="0" y="7.5" width="3" height="6"/><rect x="6.75" y="3" width="3" height="15"/><rect x="13.5" y="5.5" width="3" height="10"/><rect x="20.25" y="0" width="3" height="21"/><rect x="27" y="7.5" width="3" height="6"/></svg>
+    <h1>Український синтез мовлення <span>з емоціями</span></h1>
+    <p>Напишіть текст, виберіть емоцію і натисніть «Озвучити». Модель працює <strong>у вашому браузері</strong>: текст нікуди не надсилається, сервер і відеокарта не потрібні.</p>
+  </header>
+
+  <section class="card">
+    <textarea id="text" spellcheck="false" lang="uk" aria-label="Текст для озвучення">Коли́ ми нарешті дісталися вершини, сонце вже сіда́ло за далекі хребти, вітер ущух, і стало так тихо, що було чути, як десь унизу, в долині, гавкає собака й дзвенять дзвіночки на шиях овець.</textarea>
+    <div class="helper">
+      <button type="button" id="mark" title="Вставити знак наголосу після голосної, за якою стоїть курсор">´ наголос</button>
+      <button type="button" id="tempo" aria-expanded="false" aria-controls="tempo-panel" title="Змінити темп частини тексту">темп слів</button>
+      <span>Наголос не там? Поставте курсор одразу після потрібної голосної і натисніть «´ наголос». Кнопка «темп слів» сповільнює або пришвидшує виділені слова.</span>
+    </div>
+    <div class="tempo" id="tempo-panel" hidden>
+      <div class="slider">
+        <label for="tempo-range">Темп виділених слів</label>
+        <output id="tempo-value" for="tempo-range">0.70</output>
+        <input type="range" id="tempo-range" min="0.5" max="2" step="0.05" value="0.7">
+      </div>
+      <button type="button" id="tempo-insert">Вставити тег</button>
+      <span>Виділіть слова в тексті, виберіть темп (1 — без змін, менше — повільніше) і натисніть «Вставити тег»: довкола них з'явиться <code>[speed=0.7]…[/speed]</code>. Без виділення тег вставиться порожнім на місці курсора.</span>
+    </div>
+    <div class="row" id="examples" role="group" aria-label="Приклади"><span>Приклади</span></div>
+    <div class="row" id="voices" role="group" aria-label="Голос" hidden><span>Голос</span></div>
+    <div class="row" id="styles" role="group" aria-label="Емоція"><span>Емоція</span></div>
+    <div class="controls">
+      <div class="slider">
+        <label for="strength" title="Наскільки виразна емоція: 1 — як у записах голосу">Сила емоції</label>
+        <output id="strength-value" for="strength">1.00</output>
+        <input type="range" id="strength" min="0" max="2" step="0.25" value="1" disabled>
+      </div>
+      <div class="slider">
+        <label for="speed">Темп</label>
+        <output id="speed-value" for="speed">1.00</output>
+        <input type="range" id="speed" min="0.7" max="1.4" step="0.05" value="1">
+      </div>
+      <button type="button" id="speak" disabled>Озвучити</button>
+    </div>
+  </section>
+
+  <div class="state">
+    <p id="status" role="status">Завантаження…</p>
+    <div class="track" id="bar" hidden><span></span></div>
+    <ul id="stages" aria-label="Етапи завантаження"></ul>
+  </div>
+
+  <section class="result" id="result" hidden>
+    <div class="playback">
+      <audio id="audio" controls></audio>
+      <a id="download" download="liltts.wav">Завантажити WAV</a>
+    </div>
+    <dl>
+      <div><dt>Аудіо</dt><dd id="m-audio">–</dd></div>
+      <div><dt>Час генерації</dt><dd id="m-time">–</dd></div>
+      <div><dt>Швидкість</dt><dd id="m-speed">–</dd></div>
+      <div><dt>Емоція</dt><dd id="m-style">–</dd></div>
+    </dl>
+    <details>
+      <summary>Як модель прочитала текст (ˈ стоїть перед наголошеною голосною)</summary>
+      <pre id="phonemes"></pre>
+    </details>
+  </section>
+
+  <section class="facts">
+    <div><b id="f-parameters">—</b><span>параметрів, разом із вокодером</span></div>
+    <div><b id="f-size">—</b><span>файл моделі</span></div>
+    <div><b id="f-styles">—</b><span id="f-voices">для одного голосу</span></div>
+  </section>
+
+  <footer>
+    <p>Перший візит завантажує близько 80 МБ: модель, рушій ONNX Runtime і словник наголосів. Далі файли беруться з кешу браузера, і сторінка відкривається за кілька секунд.</p>
+    <p>Наголос ставиться за словником. У словах, що пишуться однаково, а наголошуються по-різному (<code>за́мок</code> і <code>замо́к</code>), він може бути хибним — тоді поставте його самі кнопкою «´ наголос». Числа, дати й скорочення модель читає сама.</p>
+    <p>«Сила емоції» — наскільки виразно вона звучить: 1 — як у записах голосу, менше — стриманіше, більше — виразніше. Вище за 1,5 у голосі може з'явитися металевий призвук.</p>
+    <p id="laugh-note">Сміх пишеться просто в тексті: <code>ха-ха-ха</code> — сміх уголос, <code>хе-хе</code> — тихий смішок, <code>х-х</code> — видих без голосу. Найкраще він звучить з емоцією «сміх».</p>
+    <p>Модель невелика і навчена на синтетичних записах, тож може помилятися в рідкісних словах та іменах.</p>
+    <p>Це liltts — відкритий код під ліцензією Apache 2.0: <a href="https://github.com/skypro1111/liltts" rel="noopener">github.com/skypro1111/liltts</a>.</p>
+  </footer>
+</main>
+
+<script src="player.js"></script>
+<script>
+(() => {
+"use strict";
+
+const EXAMPLES = [                                        // label, text, style tag, the text for a male voice if it differs
+  ["Привітання", "Добрий день! Я маленька модель синтезу мовлення українською і працюю просто у вашому браузері.", null],
+  ["Числа", "Зустріч перенесли на 14:30, 1-го квітня, тож у нас лишилося близько 45 хвилин. Квиток ко́штує 250 грн.", null],
+  ["Відпустка", "Ура, нам нарешті погодили відпустку! Пакуй валізи, завтра їдемо до мо́ря.", "happy"],
+  ["Торт", "Та невже? Ти сам спік цей торт? Нізащо б не повірила!", "surprised",
+   "Та невже? Ти сам спік цей торт? Нізащо б не повірив!"],
+  ["Лист", "Я так довго чекала на цей лист, а він так і не прийшов.", "sad",
+   "Я так довго чекав на цей лист, а він так і не прийшов."],
+  ["Мої речі", "Скільки разів я просила не чіпати мої речі! Це вже ні в які ворота не лізе.", "angry",
+   "Скільки разів я просив не чіпати мої речі! Це вже ні в які ворота не лізе."],
+  ["Обережно!", "Обережно, там машина! Негайно відійди від дороги!", "shouting"],
+  ["Знову дощ", "О, чудово, знову дощ. Саме те, про що я мріяла у свій єдиний вихідний.", "sarcastic",
+   "О, чудово, знову дощ. Саме те, про що я мріяв у свій єдиний вихідний."],
+  ["Діти сплять", "Тихіше, діти щойно заснули. Поговорімо на кухні.", "whispers"],
+  ["Сміх", "Ой, не можу, ха-ха-ха! Ти бачив, як наш кіт злякався огірка? Він підстрибнув аж до стелі, ха-ха.", "laughing"],
+  ["За́мок і замо́к", "За́мок на горі зачинили на новий замо́к.", null],
+  ["Темп", "[speed=0.6]Спочатку все було спокійно: ми неквапно йшли засніженим лісом, слухали тишу і роздивлялися сліди на снігу́.[/speed] [speed=1.7]А потім хтось глянув на годинник і зрозумів, що потяг відходить за десять хвилин, тож ми схопили наплічники й щодуху помчали на станцію![/speed]", null],
+];
+const NO_STYLE = "без емоції";
+const STYLES = [                                          // the model's tag, the label; in the order shown
+  ["happy", "радість"], ["excited", "захват"], ["laughing", "сміх"], ["surprised", "подив"],
+  ["curious", "цікавість"], ["thoughtful", "задума"], ["sad", "сум"], ["annoyed", "роздратування"],
+  ["angry", "злість"], ["shouting", "крик"], ["sarcastic", "сарказм"], ["whispers", "шепіт"],
+];
+const VOICES = [["Siren", "жіночий", false], ["Boyd", "чоловічий", true]];      // the model's name, the label, is it a male voice; in the order shown
+const STAGES = [["engine", "Рушій моделі"], ["model", "Модель"], ["start", "Запуск моделі"], ["dictionary", "Словник наголосів"]];
+const ACUTE = "́";
+
+const at = (id) => document.getElementById(id);
+const text = at("text"), speakButton = at("speak"), strength = at("strength"), speed = at("speed");
+const statusLine = at("status"), bar = at("bar"), stageList = at("stages"), audio = at("audio"), download = at("download");
+
+let ready = false;            // the model is loaded
+let pending = false;          // a request is with the worker
+let requestId = 0;
+let clipUrl = null;           // object URL of the last clip
+let sampleRate = 24000;
+let player = null;            // made on the first request: sound may only start from a click
+let voiceId = 0;
+let maleVoice = false;        // the examples speak of themselves as the voice would
+let styleTag = null;          // the chosen style, null for none
+const styleIds = new Map();   // tag -> id, empty until the model is ready
+let requestStyle = NO_STYLE;  // label of the style of the request with the worker
+let lines = [];               // phoneme lines of that request
+
+function pill(label, action) {
+  const button = document.createElement("button");
+  button.setAttribute("type", "button");
+  button.textContent = label;
+  button.onclick = action;
+  return button;
+}
+function press(buttons, chosen) {
+  for (const button of buttons) button.setAttribute("aria-pressed", button === chosen ? "true" : "false");
+}
+
+// --- status line ---------------------------------------------------------------------------------------------------
+
+function show(message, progress) {
+  statusLine.textContent = message;
+  bar.hidden = progress === undefined;
+  if (progress !== undefined) bar.firstElementChild.style.width = Math.round(progress * 100) + "%";
+}
+
+// --- loading stages ------------------------------------------------------------------------------------------------
+
+const megabytes = (bytes) => (bytes / 1e6).toFixed(1).replace(".", ",");
+
+const stages = STAGES.map(([key, name]) => {
+  const part = (className) => {
+    const element = document.createElement("span");
+    element.className = className;
+    return element;
+  };
+  const row = document.createElement("li"), sign = part("sign"), title = part("name"), track = part("track"),
+        fill = part("fill"), note = part("note");
+  title.textContent = name;
+  track.append(fill);
+  for (const child of [sign, title, track, note]) row.append(child);
+  stageList.append(row);
+  return { key, row, sign, fill, note, state: "wait", received: 0, total: 0, starting: false, since: 0, took: 0 };
+});
+
+function drawStage(stage) {
+  const seconds = Math.round((performance.now() - stage.since) / 1000);
+  const complete = stage.starting || (stage.total > 0 && stage.received >= stage.total);
+  const downloading = stage.state === "run" && !complete && stage.received > 0;
+  stage.row.className = stage.state;
+  stage.fill.className = stage.state === "run" && !downloading ? "fill busy" : "fill";
+  stage.fill.style.width = downloading ? Math.round(stage.received / stage.total * 100) + "%" : "";
+  if (stage.state === "wait") {
+    stage.sign.textContent = "·";
+    stage.note.textContent = "очікує";
+  } else if (stage.state === "done") {
+    stage.sign.textContent = "✓";
+    stage.note.textContent = `готово · ${(stage.took / 1000).toFixed(1)} с`;
+  } else {
+    stage.sign.textContent = "›";
+    stage.note.textContent = downloading ? `${megabytes(stage.received)} з ${megabytes(stage.total)} МБ · ${seconds} с`
+      : complete ? `запускаю… ${seconds} с` : `з'єднуюсь… ${seconds} с`;
+  }
+}
+
+function updateStage(message) {
+  const stage = stages.find((known) => known.key === message.key);
+  if (!stage) return;
+  const now = performance.now();
+  if (stage.state === "wait") stage.since = now;
+  if (message.state === "done" && stage.state !== "done") stage.took = now - stage.since;
+  stage.state = message.state;
+  if (message.total) stage.total = message.total;
+  if (message.received) stage.received = message.received;
+  if (message.phase === "start") stage.starting = true;
+  drawStage(stage);
+}
+
+// --- controls ------------------------------------------------------------------------------------------------------
+
+function refreshButton() {
+  const playing = Boolean(player && player.playing);
+  speakButton.textContent = playing ? "Зупинити" : "Озвучити";
+  speakButton.disabled = !playing && (!ready || pending || !text.value.trim());
+}
+
+const plainButton = pill(NO_STYLE, () => chooseStyle(null));
+const styleButtons = STYLES.map(([tag, label]) => {
+  const button = pill(label, () => chooseStyle(tag));
+  button.dataset.tag = tag;
+  button.setAttribute("data-tag", tag);                   // the same thing in a browser; said twice for a document that is not one
+  button.disabled = true;
+  return button;
+});
+
+// A style the model does not have (or does not have yet) leaves the choice at "none".
+function chooseStyle(tag) {
+  styleTag = styleIds.has(tag) ? tag : null;
+  strength.disabled = styleTag === null;
+  const chosen = STYLES.findIndex(([known]) => known === styleTag);
+  press([plainButton, ...styleButtons], chosen < 0 ? plainButton : styleButtons[chosen]);
+}
+
+const exampleText = ([, example, , male]) => (maleVoice && male ? male : example);
+for (const entry of EXAMPLES) {
+  const [label, , tag] = entry;
+  at("examples").append(pill(label, () => {
+    text.value = exampleText(entry);
+    chooseStyle(tag);
+    text.focus();
+    refreshButton();
+  }));
+}
+for (const button of [plainButton, ...styleButtons]) at("styles").append(button);
+chooseStyle(null);
+
+at("mark").onclick = () => {
+  text.setRangeText(ACUTE, text.selectionStart, text.selectionEnd, "end");
+  text.focus();
+};
+// The speed tag: the panel opens on the button, and the tag goes around the selected words at the chosen speed.
+at("tempo").onclick = () => {
+  const panel = at("tempo-panel");
+  panel.hidden = !panel.hidden;
+  at("tempo").setAttribute("aria-expanded", String(!panel.hidden));
+};
+at("tempo-range").oninput = () => { at("tempo-value").textContent = Number(at("tempo-range").value).toFixed(2); };
+at("tempo-insert").onclick = () => {
+  const start = text.selectionStart, end = text.selectionEnd, chosen = text.value.slice(start, end);
+  const opening = `[speed=${Number(at("tempo-range").value)}]`;
+  text.setRangeText(opening + chosen + "[/speed]", start, end, "end");
+  if (!chosen) text.selectionStart = text.selectionEnd = start + opening.length;      // the caret waits between the tags
+  text.focus();
+  refreshButton();
+};
+strength.oninput = () => { at("strength-value").textContent = Number(strength.value).toFixed(2); };
+speed.oninput = () => { at("speed-value").textContent = Number(speed.value).toFixed(2); };
+text.oninput = refreshButton;
+text.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !speakButton.disabled) {
+    event.preventDefault();
+    speakOrStop();
+  }
+});
+// The clip and the live playback never sound together.
+audio.onplay = () => { if (player) player.stop(); };
+
+// --- speaking ------------------------------------------------------------------------------------------------------
+
+function makePlayer() {
+  const Context = window.AudioContext || window.webkitAudioContext;
+  if (!Context) return null;
+  let context = null;
+  try {
+    context = new Context({ sampleRate });
+  } catch (error) {
+    try { context = new Context(); } catch (failure) { /* no sound output: the clip plays through the audio element */ }
+  }
+  return context && livePlayer(context, refreshButton);
+}
+
+function speakOrStop() {
+  if (player && player.playing) {
+    player.stop();
+    return;
+  }
+  pending = true;
+  lines = [];
+  requestId += 1;
+  if (!player) player = makePlayer();
+  audio.pause();
+  if (player) player.begin();
+  refreshButton();
+  show("Озвучую…", 0);
+  requestStyle = styleTag === null ? NO_STYLE : STYLES.find(([tag]) => tag === styleTag)[1];
+  worker.postMessage({
+    type: "speak", id: requestId, text: text.value, voice: voiceId, speed: Number(speed.value),
+    style: styleTag === null ? 0 : styleIds.get(styleTag), strength: Number(strength.value),
+  });
+}
+speakButton.onclick = speakOrStop;
+
+// 16-bit mono PCM in a RIFF container.
+function wavFile(samples, rate) {
+  const view = new DataView(new ArrayBuffer(44 + 2 * samples.length));
+  const word = (offset, letters) => { for (let i = 0; i < 4; i++) view.setUint8(offset + i, letters.charCodeAt(i)); };
+  word(0, "RIFF");
+  view.setUint32(4, 36 + 2 * samples.length, true);
+  word(8, "WAVE");
+  word(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);                  // PCM
+  view.setUint16(22, 1, true);                  // one channel
+  view.setUint32(24, rate, true);
+  view.setUint32(28, 2 * rate, true);           // bytes per second
+  view.setUint16(32, 2, true);                  // bytes per sample frame
+  view.setUint16(34, 16, true);                 // bits per sample
+  word(36, "data");
+  view.setUint32(40, 2 * samples.length, true);
+  for (let i = 0; i < samples.length; i++) {
+    view.setInt16(44 + 2 * i, Math.trunc(Math.max(-1, Math.min(1, samples[i])) * 32767), true);
+  }
+  return new Blob([view], { type: "audio/wav" });
+}
+
+function onSentence(message) {
+  lines.push(message.phonemes);
+  if (player && message.audio) player.add(message.audio, message.sampleRate);
+  show(`Озвучую речення ${message.index + 1} з ${message.total}`, (message.index + 1) / message.total);
+}
+
+function onDone(message) {
+  pending = false;
+  refreshButton();
+  if (clipUrl) URL.revokeObjectURL(clipUrl);
+  clipUrl = URL.createObjectURL(wavFile(message.audio, message.sampleRate));
+  audio.setAttribute("src", clipUrl);
+  download.setAttribute("href", clipUrl);
+  download.setAttribute("download", `liltts-${styleTag === null ? "plain" : styleTag}.wav`);
+  // The visitor has already heard the chunks one by one, unless the browser kept them silent.
+  if (!player || !player.end()) {
+    try {
+      const started = audio.play();
+      if (started && started.catch) started.catch(() => {});
+    } catch (error) { /* the visitor can press play */ }
+  }
+
+  const samples = message.audio, seconds = samples.length / message.sampleRate;
+  at("m-audio").textContent = `${seconds.toFixed(1)} с`;
+  at("m-time").textContent = `${(message.totalTime / 1000).toFixed(2)} с`;
+  at("m-speed").textContent = `${(seconds / (message.totalTime / 1000)).toFixed(1)}× реального часу`;
+  at("m-style").textContent = requestStyle;
+  at("phonemes").textContent = lines.join("\n");
+  at("result").hidden = false;
+
+  let peak = 0, squares = 0;
+  for (let i = 0; i < samples.length; i++) {
+    peak = Math.max(peak, Math.abs(samples[i]));
+    squares += samples[i] * samples[i];
+  }
+  window.lastClip = {
+    style: requestStyle, seconds, samples: samples.length, peak, rms: Math.sqrt(squares / (samples.length || 1)),
+    totalTime: message.totalTime, modelTime: message.modelTime, phonemeTime: message.phonemeTime, phonemes: lines.slice(),
+  };
+  show("Готово.");
+}
+
+// --- the model -----------------------------------------------------------------------------------------------------
+
+function onReady(message) {
+  clearInterval(ticking);
+  setTimeout(() => { stageList.hidden = true; }, 2500);
+
+  // A voice is sent as its place in the model's list, wherever its button stands.
+  const names = message.voices || [];
+  const known = VOICES.filter(([name]) => names.includes(name));
+  voiceId = known.length ? names.indexOf(known[0][0]) : 0;
+  maleVoice = known.length ? known[0][2] : false;
+  at("voices").hidden = known.length !== 2;
+  const voiceButtons = known.map(([name, label, male]) => pill(label, () => {
+    voiceId = names.indexOf(name);
+    maleVoice = male;
+    // An example that stands in the text area as it was given follows the voice: "чекала" becomes "чекав".
+    const shown = EXAMPLES.find((entry) => entry[3] && (text.value === entry[1] || text.value === entry[3]));
+    if (shown) text.value = exampleText(shown);
+    press(voiceButtons, voiceButtons[known.findIndex(([other]) => other === name)]);
+  }));
+  for (const button of voiceButtons) at("voices").append(button);
+  press(voiceButtons, voiceButtons[0]);
+  if (known.length === 2) at("f-voices").textContent = "для кожного з двох голосів";
+
+  const tags = message.styles || [];
+  tags.forEach((tag, place) => styleIds.set(tag, place + 1));
+  styleButtons.forEach((button, place) => {
+    button.disabled = false;
+    button.hidden = !styleIds.has(STYLES[place][0]);
+  });
+  chooseStyle(styleTag);
+
+  if (message.parameters) at("f-parameters").textContent = String(message.parameters).replace(/\B(?=(\d{3})+$)/g, " ");
+  const bytes = message.files && message.files["model.onnx"];
+  if (bytes) at("f-size").textContent = `${Math.round(bytes / 1e6)} МБ`;
+  at("f-styles").textContent = `${tags.length} емоцій`;
+
+  ready = true;
+  sampleRate = message.sampleRate;
+  window.loadSeconds = message.loadTime / 1000;
+  window.threads = message.threads;
+  show(`Готово. Завантаження зайняло ${(message.loadTime / 1000).toFixed(1)} с.` + (message.threads > 1 ? ` Потоків: ${message.threads}.` : ""));
+  refreshButton();
+}
+
+function onError(message) {
+  clearInterval(ticking);
+  pending = false;
+  if (player) player.end();
+  refreshButton();
+  show(message.plain ? message.message : "Щось пішло не так: " + message.message);
+}
+
+const threads = new URLSearchParams(location.search).get("threads");
+const worker = new Worker("worker.js?v=3" + (threads ? "&threads=" + Number(threads) : ""));
+worker.onmessage = (event) => {
+  const message = event.data;
+  if (message.type === "stage") updateStage(message);
+  else if (message.type === "ready") onReady(message);
+  else if (message.type === "error") onError(message);
+  else if (message.type === "status") show(message.text, typeof message.progress === "number" ? message.progress : undefined);
+  else if (message.id !== requestId) return;              // an answer to an earlier request
+  else if (message.type === "sentence") onSentence(message);
+  else if (message.type === "done") onDone(message);
+};
+worker.onerror = (event) => {
+  clearInterval(ticking);
+  show("Не вдалося запустити: " + event.message);
+};
+
+// The worker's scripts are being fetched from this moment, so the first stage runs already.
+stages.forEach(drawStage);
+updateStage({ key: "engine", state: "run" });
+const ticking = setInterval(() => {
+  for (const stage of stages) if (stage.state === "run") drawStage(stage);
+}, 500);
+show("Завантаження…");
+worker.postMessage({ type: "load" });
+})();
+</script>
+</body>
+</html>
