@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from .config import Config
+from .flow import FlowMelStage
 from .sourcefilter import SourceFilterStage
 from .text import CLOSING_IDS, SOUNDING_IDS, VOWEL_IDS
 
@@ -24,6 +25,7 @@ PITCH_BOUNDS, ENERGY_BOUNDS = (-2.0, 1.5), (-4.5, 3.0)
 MAGNITUDE_CAP = 100.0
 SCORER_DROPOUT = 0.3            # a constant of the focus scorer, not the configuration's rate
 STYLE_STRENGTH_RANGE, SPEED_RANGE, PITCH_RANGE_RANGE = (0.0, 4.0), (0.25, 4.0), (0.0, 3.0)
+FOCUS_STRENGTH_RANGE = (0.0, 3.0)
 
 
 class TooManyFrames(ValueError):
@@ -72,6 +74,32 @@ def table_with_empty_row(rows, width):
     """A table whose id 0 means "nothing": row 0 is zero and never receives a gradient,
     whatever the loss, so it stays zero through training."""
     return nn.Embedding(rows, width, padding_idx=0)
+
+
+def style_vector(table, style, strength):
+    """Style vector [B, 1, C] from style indices [B] (0: none) or float weights [B, 1 + styles] for mixing."""
+    if style is None:
+        return None
+    if style.ndim == 2:
+        vectors = style.to(table.weight.dtype) @ table.weight
+        active = (style[:, 1:].abs() > 1e-6).sum(dim=1) > 1
+        if bool(active.any()):
+            ref_norm = table.weight[1:].norm(dim=-1).mean().clamp_min(1e-6)
+            cap = 1.6 * ref_norm
+            v_norm = vectors.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            scale = torch.where(active[:, None] & (v_norm > cap), cap / v_norm, torch.ones_like(v_norm))
+            vectors = vectors * scale
+        vectors = vectors.unsqueeze(1)
+    else:
+        vectors = per_row(table, style)
+    return vectors * strength
+
+
+def apply_film(x, style_vec, layer, mask=None):
+    if style_vec is None or layer is None:
+        return x
+    scale, shift = layer(style_vec).chunk(2, dim=-1)
+    return masked(x * (1.0 + scale) + shift, mask)
 
 
 # --- transformer ------------------------------------------------------------------
@@ -130,17 +158,31 @@ class TransformerLayer(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, config, layers):
+    def __init__(self, config, layers, loops=1):
         super().__init__()
         self.head_width = config.head_width
+        self.loops = int(loops)
         self.layers = nn.ModuleList(TransformerLayer(config) for _ in range(layers))
         self.output_norm = nn.LayerNorm(config.model_width)
+        if self.loops > 1:
+            self.loop_in = nn.Linear(config.model_width, config.model_width, bias=False)
+            self.loop_step = nn.Embedding(self.loops, config.model_width)
+            self.loop_norm = nn.LayerNorm(config.model_width)
 
     def forward(self, x, mask=None):
         rotation = rotation_table(x.shape[1], self.head_width, x.device)
-        for layer in self.layers:
-            x = layer(x, mask, rotation)
-        return masked(self.output_norm(x), mask)
+        if self.loops <= 1:
+            for layer in self.layers:
+                x = layer(x, mask, rotation)
+            return masked(self.output_norm(x), mask)
+        x0 = self.loop_in(x)
+        h = x
+        for t in range(self.loops):
+            step_e = self.loop_step.weight[t]
+            h = masked(h + step_e, mask) if t == 0 else masked(self.loop_norm(h + x0 + step_e), mask)
+            for layer in self.layers:
+                h = layer(h, mask, rotation)
+        return masked(self.output_norm(h), mask)
 
 
 # --- stages ---------------------------------------------------------------------------
@@ -154,12 +196,12 @@ class TextStage(nn.Module):
         self.voice_table = nn.Embedding(len(config.voice_names), width)
         if config.style_names:
             self.style_table = table_with_empty_row(len(config.style_names) + 1, width)
-        self.transformer = Transformer(config, config.text_blocks)
+        self.transformer = Transformer(config, config.text_blocks, loops=config.text_loops)
 
     def forward(self, ids, stress, voice, style, strength, mask=None):
         x = self.symbol_table(ids) + self.stress_table(stress) + per_row(self.voice_table, voice)
         if style is not None:
-            x = x + strength * per_row(self.style_table, style)
+            x = x + style_vector(self.style_table, style, strength)
         return self.transformer(masked(x, mask), mask)
 
 
@@ -249,6 +291,21 @@ def frame_layout(counts, length=None):
     return ends, source.clamp(max=counts.shape[1] - 1), frame < totals.unsqueeze(1)
 
 
+def focus_regions(marks, closing, mask=None):
+    """Map binary focus [B, N] (0/1) -> 3-way regions [B, N]: 0=pre/none, 1=focused word, 2=post-focal."""
+    active = marks > 0 if mask is None else ((marks > 0) & mask)
+    cf = active.long().cumsum(dim=1)
+    prev_cf = F.pad(cf[:, :-1], (1, 0), value=0)
+    is_start = F.pad(closing[:, :-1], (1, 0), value=True)
+    idx = torch.arange(marks.shape[1], device=marks.device).unsqueeze(0).expand_as(marks)
+    start_idx = torch.where(is_start, idx, torch.zeros_like(idx)).cummax(dim=1).values
+    base_cf = prev_cf.gather(1, start_idx)
+    seen = (cf - base_cf) > 0
+    post = seen & ~closing if mask is None else (seen & mask & ~closing)
+    regions = torch.where(active, torch.ones_like(marks), torch.where(post, torch.full_like(marks, 2), torch.zeros_like(marks)))
+    return regions if mask is None else regions * mask.long()
+
+
 class FrameStage(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -256,9 +313,11 @@ class FrameStage(nn.Module):
         self.voice_table = nn.Embedding(len(config.voice_names), width)
         if config.style_names:
             self.style_table = table_with_empty_row(len(config.style_names) + 1, width)
+        if config.has_focus_word and config.prosody_focus:
+            self.focus_table = table_with_empty_row(3, width)
         self.position_projection = nn.Linear(3, width)
 
-    def forward(self, h, counts, ends, source, voice, style, strength, frame_mask=None):
+    def forward(self, h, counts, ends, source, voice, style, strength, frame_mask=None, frame_focus=None, focus_strength=1.0):
         """Repeat symbol states over their frames. ``source`` [B, T] is the symbol of every frame."""
         frame = torch.arange(source.shape[1], device=source.device).unsqueeze(0)
         own = counts.gather(1, source)
@@ -269,19 +328,38 @@ class FrameStage(nn.Module):
         e = h.gather(1, source.unsqueeze(-1).expand(-1, -1, h.shape[-1])) + self.position_projection(features)
         e = e + per_row(self.voice_table, voice)
         if style is not None:
-            e = e + strength * per_row(self.style_table, style)
+            e = e + style_vector(self.style_table, style, strength)
+        if frame_focus is not None and hasattr(self, "focus_table"):
+            ff_vec = self.focus_table(frame_focus)
+            e = e + (ff_vec * focus_strength if focus_strength != 1.0 else ff_vec)
         return masked(e, frame_mask)
 
 
 class ProsodyStage(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.transformer = Transformer(config, config.prosody_blocks)
-        self.readout = nn.Linear(config.model_width, 3)
+        width = config.model_width
+        if config.style_names and config.style_film:
+            self.style_film = nn.Linear(width, 2 * width, bias=False)
+            nn.init.zeros_(self.style_film.weight)
+        self.transformer = Transformer(config, config.prosody_blocks, loops=config.prosody_loops)
+        self.readout = nn.Linear(width, 3)
+        if config.has_focus_word and config.prosody_focus:
+            self.focus_delta = table_with_empty_row(3, 3)
+            nn.init.zeros_(self.focus_delta.weight)
 
-    def forward(self, e, frame_mask=None):
+    def forward(self, e, frame_mask=None, style_vec=None, frame_focus=None, focus_strength=1.0):
+        if style_vec is not None and hasattr(self, "style_film"):
+            e = apply_film(e, style_vec, self.style_film, frame_mask)
         g = self.transformer(e, frame_mask)
-        return g, masked(self.readout(g), frame_mask)
+        prosody = self.readout(g)
+        if frame_focus is not None and hasattr(self, "focus_delta"):
+            delta = self.focus_delta(frame_focus).to(prosody.dtype)
+            if focus_strength != 1.0:
+                delta = delta * focus_strength
+            delta = torch.stack((delta[..., 0], torch.zeros_like(delta[..., 1]), delta[..., 2]), dim=-1)
+            prosody = prosody + delta
+        return g, masked(prosody, frame_mask)
 
 
 def voice_vowels(prosody, where):
@@ -316,11 +394,24 @@ def conditioning(prosody, pitch_shift):
 class AcousticStage(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.condition_projection = nn.Linear(3, config.model_width)
+        width = config.model_width
+        self.condition_projection = nn.Linear(3, width)
+        if config.acoustic_voices:
+            self.voice_table = nn.Embedding(len(config.voice_names), width)
+            nn.init.zeros_(self.voice_table.weight)
+        if config.style_names and config.style_film:
+            self.style_film = nn.Linear(width, 2 * width, bias=False)
+            nn.init.zeros_(self.style_film.weight)
         self.transformer = Transformer(config, config.acoustic_blocks)
 
-    def forward(self, g, condition, frame_mask=None):
-        return self.transformer(masked(g + self.condition_projection(condition), frame_mask), frame_mask)
+    def forward(self, g, condition, frame_mask=None, voice=None, style_vec=None):
+        x = g + self.condition_projection(condition)
+        if voice is not None and hasattr(self, "voice_table"):
+            x = x + per_row(self.voice_table, voice)
+        x = masked(x, frame_mask)
+        if style_vec is not None and hasattr(self, "style_film"):
+            x = apply_film(x, style_vec, self.style_film, frame_mask)
+        return self.transformer(x, frame_mask)
 
 
 class ConvBranch(nn.Module):
@@ -431,7 +522,11 @@ class Network(nn.Module):
         if config.source_filter:
             self.source_filter_stage = SourceFilterStage(config)
         else:
-            self.mel_stage = MelStage(config)
+            mel_stage = MelStage(config)
+            self.mel_stage = (
+                FlowMelStage(config.model_width, mel_stage, bands=config.mel_band_count, small=config.flow_small)
+                if config.flow_head else mel_stage
+            )
             self.wave_stage = WaveStage(config)
 
         def symbol_class(ids):
@@ -453,7 +548,8 @@ class Network(nn.Module):
     def has_focus(self):
         return self.config.has_focus_word
 
-    def _validate(self, ids, stress, lengths, voice, style, style_strength, speed, pitch_shift, pitch_range, focus):
+    def _validate(self, ids, stress, lengths, voice, style, style_strength, speed, pitch_shift, pitch_range, focus,
+                  focus_strength=1.0):
         config = self.config
         if ids.dim() != 2 or stress.shape != ids.shape:
             raise ValueError("symbol ids and stress ids must be two matrices [rows, symbols] of one shape")
@@ -465,12 +561,18 @@ class Network(nn.Module):
         if rows and (int(lengths.min()) < 1 or int(lengths.max()) > symbols):
             raise ValueError("every length must be between 1 and the number of symbols")
         if style is not None:
-            if style.shape != (rows,):
-                raise ValueError("style ids must hold one value per row")
-            if rows and (int(style.min()) < 0 or int(style.max()) > len(config.style_names)):
-                raise ValueError(f"style ids must be between 0 and {len(config.style_names)}")
+            if style.ndim == 2:
+                if style.shape != (rows, len(config.style_names) + 1):
+                    raise ValueError(f"style weights must have shape [rows, {len(config.style_names) + 1}]")
+            else:
+                if style.shape != (rows,):
+                    raise ValueError("style ids must hold one value per row")
+                if rows and (int(style.min()) < 0 or int(style.max()) > len(config.style_names)):
+                    raise ValueError(f"style ids must be between 0 and {len(config.style_names)}")
         if not _in_range(style_strength, STYLE_STRENGTH_RANGE):
             raise ValueError(f"style strength {style_strength} is outside {STYLE_STRENGTH_RANGE}")
+        if not _in_range(focus_strength, FOCUS_STRENGTH_RANGE):
+            raise ValueError(f"focus strength {focus_strength} is outside {FOCUS_STRENGTH_RANGE}")
         if torch.is_tensor(speed):
             if speed.shape != ids.shape:
                 raise ValueError("a speed per symbol must have the shape of the symbol ids")
@@ -490,17 +592,20 @@ class Network(nn.Module):
 
     @torch.no_grad()
     def forward(self, ids, stress, lengths, voice, style=None, style_strength=1.0, speed=1.0, pitch_shift=0.0,
-                pitch_range=1.0, focus=None, voiced_vowels=True, seed=0):
+                pitch_range=1.0, focus=None, voiced_vowels=True, seed=0, focus_strength=1.0):
         """Padded rows of symbols -> (waveform [B, S], sample counts [B], Diagnostics).
 
+        ``style`` is either style indices [B] (0: none) or a float weight matrix [B, 1 + styles] for mixing.
         ``speed`` is one number for the call or a tensor [B, N] with a factor for every symbol:
         each symbol's predicted frames are divided by its own factor.
-        ``seed`` selects the noise of the source-filter method; the neural method draws nothing.
+        ``seed`` selects the noise of the source-filter or flow-matching method.
         """
         style_strength = float(style_strength)
+        focus_strength = float(focus_strength)
         speed = speed.to(ids.device, torch.float32) if torch.is_tensor(speed) else float(speed)
         pitch_shift, pitch_range = float(pitch_shift), float(pitch_range)
-        self._validate(ids, stress, lengths, voice, style, style_strength, speed, pitch_shift, pitch_range, focus)
+        self._validate(ids, stress, lengths, voice, style, style_strength, speed, pitch_shift, pitch_range, focus,
+                       focus_strength)
         if style is not None and not self.has_styles:
             style = None    # validated to be all zeros: no style
         config = self.config
@@ -510,10 +615,13 @@ class Network(nn.Module):
         h = self.text_stage(ids, stress, voice, style, style_strength, mask)
         sounding = self.sounding[ids]
         marks = torch.zeros_like(ids)
+        regions = None
         if self.has_focus:
             marks = focus if focus is not None else choose_focus_words(
                 self.focus_stage.scores(h), sounding, self.closing[ids], lengths)
             h = self.focus_stage(h, marks, mask)
+            if config.prosody_focus:
+                regions = focus_regions(marks, self.closing[ids], mask)
 
         counts = frame_counts(self.timing_stage(h, mask), sounding, speed, mask)
         totals = counts.sum(1)
@@ -523,17 +631,27 @@ class Network(nn.Module):
             raise TooManyFrames(f"{int(totals.max())} frames in an utterance, the limit is {config.frame_limit}")
 
         ends, source, frame_mask = frame_layout(counts)
-        e = self.frame_stage(h, counts, ends, source, voice, style, style_strength, frame_mask)
-        g, prosody = self.prosody_stage(e, frame_mask)
+        frame_focus = regions.gather(1, source) * frame_mask.long() if regions is not None else None
+        style_vec = style_vector(self.frame_stage.style_table, style, style_strength) if (style is not None and config.style_film) else None
+        e = self.frame_stage(h, counts, ends, source, voice, style, style_strength, frame_mask,
+                             frame_focus=frame_focus, focus_strength=focus_strength)
+        g, prosody = self.prosody_stage(e, frame_mask, style_vec=style_vec, frame_focus=frame_focus,
+                                        focus_strength=focus_strength)
         if voiced_vowels:
             where = self.vowel[ids].gather(1, source) & frame_mask
             if style is not None:
-                where = where & self.style_voices_vowels[style].unsqueeze(1)
+                if style.ndim == 2:
+                    silent = [i for i, voiced in enumerate(self.style_voices_vowels.tolist()) if not voiced]
+                    if silent:
+                        is_voiceless = style[:, silent].sum(dim=1) * style_strength >= 0.3
+                        where = where & (~is_voiceless).unsqueeze(1)
+                else:
+                    where = where & self.style_voices_vowels[style].unsqueeze(1)
             prosody = voice_vowels(prosody, where)
         if pitch_range != 1.0:
             prosody = scale_pitch_range(prosody, pitch_range, frame_mask)
         plain, shifted = conditioning(prosody, pitch_shift)
-        acoustic = self.acoustic_stage(g, plain, frame_mask)
+        acoustic = self.acoustic_stage(g, plain, frame_mask, voice=voice, style_vec=style_vec)
         diagnostics = Diagnostics(counts, prosody, frame_mask, marks)
         if config.source_filter:
             # Here the shift transposes the pulse train exactly; the acoustic stage saw the unshifted pitch.
@@ -542,7 +660,7 @@ class Network(nn.Module):
             waveform = self.source_filter_stage(acoustic, self.pitch_hz(prosody[..., 0] + pitch_shift), totals, noise)
             return waveform, sample_counts, diagnostics
 
-        mel = self.mel_stage(acoustic, shifted, frame_mask)
+        mel = self.mel_stage(acoustic, shifted, frame_mask, seed=seed) if config.flow_head else self.mel_stage(acoustic, shifted, frame_mask)
         # Every row is rendered on its own frames, so padding never touches its audio.
         waves = [self.wave_stage.render(mel[row, :int(totals[row])]) for row in range(rows)]
         sample_counts = (totals - 1).clamp(min=0) * config.frame_shift_samples
@@ -603,15 +721,20 @@ class Network(nn.Module):
 
         h = self.text_stage(ids, batch["stress_ids"], voice, style, strength, mask)
         scores = None
+        regions = None
         if self.has_focus:
             # The scorer learns from the states without shaping them; the recorded marks are applied, not its choice.
             scores = self.focus_stage.scores(h.detach()).float()
             h = self.focus_stage(h, batch["focus_marks"], mask)
+            if self.config.prosody_focus:
+                regions = focus_regions(batch["focus_marks"], self.closing[ids], mask)
         timing = self.timing_stage(h, mask).float()
 
         ends, source, frame_mask = frame_layout(counts, batch["mel_frames"].shape[1])
-        e = self.frame_stage(h, counts, ends, source, voice, style, strength, frame_mask)
-        g, prosody = self.prosody_stage(e, frame_mask)
+        frame_focus = regions.gather(1, source) * frame_mask.long() if regions is not None else None
+        style_vec = style_vector(self.frame_stage.style_table, style, strength) if (style is not None and self.config.style_film) else None
+        e = self.frame_stage(h, counts, ends, source, voice, style, strength, frame_mask, frame_focus=frame_focus)
+        g, prosody = self.prosody_stage(e, frame_mask, style_vec=style_vec, frame_focus=frame_focus)
         prosody = prosody.float()
 
         if recorded is None:
@@ -619,6 +742,6 @@ class Network(nn.Module):
         # The recording's triple is used as it is; the model's own is the clamped, thresholded one of inference.
         own, _ = conditioning(prosody.detach(), 0.0)
         condition = torch.where(recorded.view(-1, 1, 1), batch["prosody_frames"], own)
-        acoustic = self.acoustic_stage(g, condition.to(g.dtype), frame_mask)
+        acoustic = self.acoustic_stage(g, condition.to(g.dtype), frame_mask, voice=voice, style_vec=style_vec)
         return RecordedPass(mask, frame_mask, ends[:, -1], scores, h, timing, g, prosody, recorded, condition,
                             acoustic)

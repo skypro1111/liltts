@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
 
 from . import ukrainian as rules
@@ -30,6 +31,7 @@ MARK = "\ue000"
 
 _LENGTH, _SOFT, _NON_SYLLABIC = "ː", "ʲ", "̯"
 _SOUNDS = frozenset(rules.CONSONANTS) | frozenset(rules.VOWELS)
+_FOCUS_MARK = re.compile(r"\*([^*\n]+)\*")
 
 
 class UnreadableText(ValueError):
@@ -166,3 +168,55 @@ def sentence_words(ids):
             sentences.append(words)
             words = []
     return sentences
+
+
+def phonemize_with_focus(text, auto_stress=None):
+    """Phonemise text that may contain ``*word*`` logical-stress markup.
+
+    Returns ``(Phonemes, focus_marks)`` where ``focus_marks`` is ``None`` when no
+    ``*...*`` markers appear (so the model uses its automatic focus scorer), or a
+    list of ``0/1`` flags aligned 1-to-1 with ``Phonemes.ids`` marking every symbol
+    of the starred words.
+    """
+    if "*" not in text or not _FOCUS_MARK.search(text):
+        return phonemize(text, auto_stress), None
+    clean = _FOCUS_MARK.sub(r"\1", text)
+    phones = phonemize(clean, auto_stress)
+    all_words = [span for sent in sentence_words(phones.ids) for span in sent]
+
+    flags, pos = [], 0
+    for match in _FOCUS_MARK.finditer(text):
+        for marked, segment in ((False, text[pos:match.start()]), (True, match.group(1))):
+            plain = segment.replace(MARK, "")
+            if not plain.strip():
+                continue
+            norm = rules.normalize(plain)
+            if not norm.strip():
+                continue
+            for piece in _pieces(norm):
+                if piece not in PUNCTUATION:
+                    n_words = sum(
+                        1 for w in rules.phrase_words(piece)
+                        if any(_inventory_sound(sound) is not None for sound, _ in w)
+                    )
+                    flags.extend([1 if marked else 0] * n_words)
+        pos = match.end()
+    if pos < len(text):
+        plain = text[pos:].replace(MARK, "")
+        if plain.strip():
+            norm = rules.normalize(plain)
+            if norm.strip():
+                for piece in _pieces(norm):
+                    if piece not in PUNCTUATION:
+                        n_words = sum(
+                            1 for w in rules.phrase_words(piece)
+                            if any(_inventory_sound(sound) is not None for sound, _ in w)
+                        )
+                        flags.extend([0] * n_words)
+
+    focus = [0] * len(phones.ids)
+    for flag, (a, b) in zip(flags, all_words):
+        if flag:
+            for idx in range(a, b):
+                focus[idx] = 1
+    return phones, (focus if any(focus) else None)

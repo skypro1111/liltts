@@ -7,7 +7,7 @@ from .network import Network
 from .text import FRONTEND_IDENTITY, frontend_fingerprint
 
 FORMAT_VERSION = 5
-VOICE_TABLES = ("text_stage.voice_table.weight", "frame_stage.voice_table.weight")
+VOICE_TABLES = ("text_stage.voice_table.weight", "frame_stage.voice_table.weight", "acoustic_stage.voice_table.weight")
 
 
 def read_container(path):
@@ -51,5 +51,6 @@ def subset_voices(container, voices):
     rows = torch.tensor([known.index(name) for name in voices])
     result = dict(container, config=dict(container["config"], voice_names=voices), model=dict(container["model"]))
     for name in VOICE_TABLES:
-        result["model"][name] = container["model"][name][rows].clone()
+        if name in container["model"]:
+            result["model"][name] = container["model"][name][rows].clone()
     return result

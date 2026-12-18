@@ -31,7 +31,8 @@ def _speak(args, parser):
     text = args.text if args.text is not None else Path(args.text_file).read_text(encoding="utf-8")
     try:
         raw, utterances = speak(model, text, voice, peak=None, style=args.style, style_strength=args.style_strength,
-                                speed=args.speed, pitch_shift=args.pitch_offset, pitch_range=args.pitch_span)
+                                speed=args.speed, pitch_shift=args.pitch_offset, pitch_range=args.pitch_span,
+                                focus_strength=args.focus_strength)
     except UnreadableText:
         print("Nothing to read: only Ukrainian text can be read aloud. No file was written.", file=sys.stderr)
         return 1
@@ -205,8 +206,10 @@ def build_parser():
     speak.add_argument("--output", required=True, help="sound file; the extension chooses the container")
     speak.add_argument("--voice", help="default: the first voice of the checkpoint")
     speak.add_argument("--list-voices", action="store_true", help="print the voices and exit")
-    speak.add_argument("--style")
+    speak.add_argument("--style", help="style name or weighted mix such as 'angry:0.9,whispers:0.9'")
     speak.add_argument("--style-strength", type=float, default=1.0)
+    speak.add_argument("--focus-strength", type=float, default=None,
+                       help="strength of logical stress (default: 1.0 automatic, 1.5 with *word* markup)")
     speak.add_argument("--speed", type=float, default=1.0,
                        help="larger is faster; [speed=0.8]words[/speed] in the text changes it for those words")
     speak.add_argument("--pitch-offset", type=float, default=0.0, help="in natural-log units, 0.0578 per semitone")
