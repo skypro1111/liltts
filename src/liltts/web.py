@@ -107,7 +107,8 @@ def check_graph(path, model):
     feed = {"tokens": np.array([phonemes.ids], dtype=np.int64), "stress": np.array([phonemes.stress], dtype=np.int64),
             "voice": np.zeros(1, dtype=np.int64), "speed": np.ones(1, dtype=np.float32),
             "pitch_shift": np.zeros(1, dtype=np.float32), "pitch_range": np.ones(1, dtype=np.float32),
-            "style": np.ones(1, dtype=np.int64), "style_strength": np.ones(1, dtype=np.float32)}
+            "style": np.ones(1, dtype=np.int64), "style_strength": np.ones(1, dtype=np.float32),
+            "style_weights": np.zeros((1, len(model.config.style_names) + 1), dtype=np.float32)}
     session = onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
     started = time.perf_counter()
     audio = session.run(["audio"], {name: feed[name] for name in input_names(model)})[0][0]

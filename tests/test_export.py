@@ -12,11 +12,15 @@ CONTROLS = [dict(), dict(style=1, style_strength=1.5, speed=0.7, pitch_shift=-0.
             dict(style=2, speed=1.6, pitch_range=0.0), dict(style=2, style_strength=0.0, pitch_shift=0.4)]
 
 
-def feed_for(model, row, voice=0, style=0, style_strength=1.0, speed=1.0, pitch_shift=0.0, pitch_range=1.0):
+def feed_for(model, row, voice=0, style=0, style_strength=1.0, speed=1.0, pitch_shift=0.0, pitch_range=1.0,
+             style_weights=None):
     ids, stress, _, voices = batch([row], voice)
+    weights = (torch.zeros(1, len(model.config.style_names) + 1) if style_weights is None
+               else torch.as_tensor(style_weights, dtype=torch.float32).reshape(1, -1))
     feed = {"tokens": ids, "stress": stress, "voice": voices, "speed": torch.tensor([speed]),
             "pitch_shift": torch.tensor([pitch_shift]), "pitch_range": torch.tensor([pitch_range]),
-            "style": torch.tensor([style]), "style_strength": torch.tensor([style_strength])}
+            "style": torch.tensor([style]), "style_strength": torch.tensor([style_strength]),
+            "style_weights": weights}
     return {name: feed[name] for name in input_names(model)}
 
 
@@ -62,7 +66,7 @@ def test_metadata(model):
                             "frontend_fingerprint", "inputs", "outputs", "styles", "speed_per_symbol"]
     assert record["speed_per_symbol"] is True
     assert record["inputs"] == ["tokens", "stress", "voice", "speed", "pitch_shift", "pitch_range", "style",
-                                "style_strength"]
+                                "style_strength", "style_weights"]
     assert record["outputs"] == ["audio", "durations"] and record["step"] is None
     assert record["voices"] == ["Anna", "Borys"] and len(record["symbols"]) == 116
     assert (record["sample_rate"], record["hop"], record["max_tokens"], record["max_frames"]) == (24000, 8, 512, 3000)
@@ -100,6 +104,7 @@ def test_onnx_graph(rows, tmp_path, styles):
     assert described["durations"] == (INT64, [1, "tokens"])
     if styles:
         assert described["style"] == (INT64, [1]) and described["style_strength"] == (FLOAT, [1])
+        assert described["style_weights"] == (FLOAT, [1, len(model.config.style_names) + 1])
 
     # Lengths other than the traced one, both voices, every control.
     session = runtime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
@@ -122,3 +127,13 @@ def test_onnx_graph(rows, tmp_path, styles):
             assert np.array_equal(got_counts, counts.numpy())
             assert got_audio.shape == audio.shape == (1, (int(counts.sum()) - 1) * model.config.frame_shift_samples)
             assert np.allclose(got_audio, audio.numpy(), atol=2e-4)
+    if styles:
+        # Continuous emotion mixing (positive + negative weights, including voiceless style) matches PyTorch.
+        mix = torch.tensor([[0.0, 0.9, -0.5, 0.7][:len(model.config.style_names) + 1]], dtype=torch.float32)
+        feed = feed_for(model, rows[0], 0, style=0, style_strength=1.4, style_weights=mix)
+        got_audio, got_counts = session.run(None, {name: value.numpy() for name, value in feed.items()})
+        with torch.no_grad():
+            wave, samples, diagnostics = model(*batch([rows[0]], 0), style=mix, style_strength=1.4)
+        assert np.array_equal(got_counts, diagnostics.frame_counts.numpy())
+        assert got_audio.shape == wave.shape == (1, int(samples))
+        assert np.allclose(got_audio, wave.numpy(), atol=2e-4)

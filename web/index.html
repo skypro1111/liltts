@@ -103,7 +103,7 @@ textarea:focus-visible { outline-offset: 0; }
 .row { display: flex; flex-wrap: wrap; gap: 0.375rem; margin-top: 1.15rem; }
 .row > span { flex: 0 0 100%; margin-bottom: 0.1rem; }
 .row > span, .controls label, dt { font-size: 0.8rem; font-weight: 600; color: var(--muted); }
-.row > button, #mark, #tempo, #tempo-insert {
+.row > button, #mark, #tempo, #tempo-insert, #mix-toggle, .mix-presets > button, .mix-remove {
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
@@ -117,16 +117,34 @@ textarea:focus-visible { outline-offset: 0; }
   white-space: nowrap;
   transition: background-color 0.15s, box-shadow 0.15s;
 }
-.row > button:hover:enabled, #mark:hover, #tempo:hover, #tempo-insert:hover { box-shadow: inset 0 0 0 1px var(--edge); }
-.row > button:disabled { color: var(--muted); opacity: 0.55; }
-#mark, #tempo, #tempo-insert { box-shadow: inset 0 0 0 1px var(--edge); font-size: 0.88rem; }
-#tempo[aria-expanded="true"] { box-shadow: inset 0 0 0 2px var(--ink); }
+.row > button:hover:enabled, #mark:hover, #tempo:hover, #tempo-insert:hover, #mix-toggle:hover, .mix-presets > button:hover:enabled, .mix-remove:hover { box-shadow: inset 0 0 0 1px var(--edge); }
+.row > button:disabled, .mix-presets > button:disabled { color: var(--muted); opacity: 0.55; }
+#mark, #tempo, #tempo-insert, #mix-toggle { box-shadow: inset 0 0 0 1px var(--edge); font-size: 0.88rem; }
+#tempo[aria-expanded="true"], #mix-toggle[aria-expanded="true"] { box-shadow: inset 0 0 0 2px var(--ink); }
 /* The panel of the speed tag: its slider, the button that writes the tag, and what it does. */
 .tempo { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 0.9rem; margin-top: 0.7rem; padding: 0.7rem 0.8rem;
          border-radius: 6px; box-shadow: inset 0 0 0 1px var(--line); }
 .tempo[hidden] { display: none; }
 .tempo .slider label { font-size: 0.8rem; font-weight: 600; color: var(--muted); }
 .tempo span { flex: 1 1 15rem; font-size: 0.84rem; line-height: 1.4; color: var(--muted); }
+/* Emotion mixing bar and panel. */
+.mix-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.9rem; margin-top: 0.75rem; }
+.mix-bar[hidden] { display: none; }
+.mix-bar span { flex: 1 1 15rem; font-size: 0.84rem; line-height: 1.4; color: var(--muted); }
+.mix { display: flex; flex-direction: column; gap: 0.7rem; margin-top: 0.65rem; padding: 0.75rem 0.85rem;
+       border-radius: 6px; box-shadow: inset 0 0 0 1px var(--line); }
+.mix[hidden] { display: none; }
+.mix-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 0.375rem; }
+.mix-presets > span { flex: 0 0 100%; font-size: 0.8rem; font-weight: 600; color: var(--muted); }
+.mix-presets > button { min-height: 2rem; padding: 0 0.65rem; font-size: 0.84rem; background: var(--field); box-shadow: none; }
+.mix-rows { display: flex; flex-direction: column; gap: 0.45rem; }
+.mix-row { display: grid; grid-template-columns: 7.5rem minmax(6rem, 1fr) 3.2rem auto; align-items: center; gap: 0.5rem; }
+.mix-row[hidden] { display: none; }
+.mix-row label { font-size: 0.88rem; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mix-row input { width: 100%; height: 1.8rem; margin: 0; accent-color: var(--ink); }
+.mix-row output { text-align: right; font: 0.84rem var(--mono); color: var(--muted); }
+.mix-remove { min-height: 1.8rem; padding: 0 0.5rem; font-size: 0.9rem; line-height: 1; }
+.mix-hint { margin: 0; font-size: 0.82rem; line-height: 1.4; color: var(--muted); }
 /* A choice is a filled tile with a small box that fills when it is chosen, and the chosen tile gets a frame:
    the state does not hang on colour alone. */
 .row > button[aria-pressed] { background: var(--field); box-shadow: none; }
@@ -296,6 +314,15 @@ code { padding: 0.1em 0.36em; border-radius: 4px; background: var(--surface); bo
     <div class="row" id="examples" role="group" aria-label="Приклади"><span>Приклади</span></div>
     <div class="row" id="voices" role="group" aria-label="Голос" hidden><span>Голос</span></div>
     <div class="row" id="styles" role="group" aria-label="Емоція"><span>Емоція</span></div>
+    <div class="mix-bar" id="mix-bar" hidden>
+      <button type="button" id="mix-toggle" aria-expanded="false" aria-controls="mix-panel">мікс емоцій</button>
+      <span>Змішайте кілька емоцій з різною вагою (додатною або від'ємною).</span>
+    </div>
+    <div class="mix" id="mix-panel" hidden>
+      <div class="mix-presets" id="mix-presets" role="group" aria-label="Готові мікси"><span>Готові мікси</span></div>
+      <div class="mix-rows" id="mix-rows"></div>
+      <p class="mix-hint" id="mix-hint">Натискайте кілька емоцій угорі, щоб додати їх у мікс. Від'ємна вага прибирає риси емоції.</p>
+    </div>
     <div class="controls">
       <div class="slider">
         <label for="strength" title="Наскільки виразна емоція: 1 — як у записах голосу">Сила емоції</label>
@@ -379,6 +406,12 @@ const STYLES = [                                          // the model's tag, th
   ["curious", "цікавість"], ["thoughtful", "задума"], ["sad", "сум"], ["annoyed", "роздратування"],
   ["angry", "злість"], ["shouting", "крик"], ["sarcastic", "сарказм"], ["whispers", "шепіт"],
 ];
+const MIX_PRESETS = [
+  ["злість + шепіт", { angry: 0.9, whispers: 0.9 }, 1.4],
+  ["ніжний шепіт", { happy: 0.7, whispers: 0.6 }, 1.3],
+  ["іронічний сум", { sarcastic: 0.8, sad: 0.5 }, 1.3],
+  ["спокійна радість", { happy: 0.9, excited: -0.5 }, 1.2],
+];
 const VOICES = [["Siren", "жіночий", false], ["Boyd", "чоловічий", true]];      // the model's name, the label, is it a male voice; in the order shown
 const STAGES = [["engine", "Рушій моделі"], ["model", "Модель"], ["start", "Запуск моделі"], ["dictionary", "Словник наголосів"]];
 const ACUTE = "́";
@@ -397,7 +430,11 @@ let voiceId = 0;
 let maleVoice = false;        // the examples speak of themselves as the voice would
 let styleTag = null;          // the chosen style, null for none
 const styleIds = new Map();   // tag -> id, empty until the model is ready
+let supportsMix = false;      // the loaded model accepts style_weights
+let mixMode = false;          // multiple styles with weights are chosen together
+const mixWeights = new Map(); // tag -> weight in [-1, 1]
 let requestStyle = NO_STYLE;  // label of the style of the request with the worker
+let requestSlug = "plain";    // file name suffix of that request
 let lines = [];               // phoneme lines of that request
 
 function pill(label, action) {
@@ -488,8 +525,110 @@ const styleButtons = STYLES.map(([tag, label]) => {
   return button;
 });
 
+const styleLabel = (tag) => {
+  const entry = STYLES.find(([known]) => known === tag);
+  return entry ? entry[1] : tag;
+};
+const formatWeight = (value) => (value >= 0 ? `+${value.toFixed(1)}` : `−${Math.abs(value).toFixed(1)}`);
+
+const mixRows = new Map();
+for (const [tag, label] of STYLES) {
+  const row = document.createElement("div");
+  row.className = "mix-row";
+  row.hidden = true;
+  const name = document.createElement("label");
+  name.textContent = label;
+  const slider = document.createElement("input");
+  slider.setAttribute("type", "range");
+  slider.setAttribute("min", "-1");
+  slider.setAttribute("max", "1");
+  slider.setAttribute("step", "0.1");
+  slider.value = "1";
+  slider.setAttribute("aria-label", `Вага емоції: ${label}`);
+  const out = document.createElement("output");
+  out.textContent = "+1.0";
+  slider.oninput = () => {
+    const value = Number(slider.value);
+    mixWeights.set(tag, value);
+    out.textContent = formatWeight(value);
+  };
+  const drop = pill("×", () => {
+    mixWeights.delete(tag);
+    renderMix();
+  });
+  drop.className = "mix-remove";
+  drop.setAttribute("aria-label", `Прибрати ${label}`);
+  row.append(name, slider, out, drop);
+  at("mix-rows").append(row);
+  mixRows.set(tag, { row, slider, out });
+}
+
+function renderMix() {
+  if (!mixMode) return;
+  plainButton.setAttribute("aria-pressed", mixWeights.size === 0 ? "true" : "false");
+  for (const button of styleButtons) {
+    button.setAttribute("aria-pressed", mixWeights.has(button.dataset.tag) ? "true" : "false");
+  }
+  for (const [tag, item] of mixRows) {
+    const active = mixWeights.has(tag);
+    item.row.hidden = !active;
+    if (active) {
+      const value = mixWeights.get(tag);
+      item.slider.value = String(value);
+      item.out.textContent = formatWeight(value);
+    }
+  }
+  strength.disabled = mixWeights.size === 0;
+  at("mix-hint").textContent = mixWeights.size
+    ? "Налаштуйте ваги повзунками (від'ємна вага прибирає риси емоції) або додайте ще емоцій угорі."
+    : "Натискайте кілька емоцій угорі, щоб додати їх у мікс. Від'ємна вага прибирає риси емоції.";
+}
+
+function setMixMode(enabled) {
+  if (enabled && !supportsMix) return;
+  mixMode = Boolean(enabled);
+  at("mix-panel").hidden = !mixMode;
+  at("mix-toggle").setAttribute("aria-expanded", String(mixMode));
+  if (mixMode) {
+    if (mixWeights.size === 0 && styleTag !== null && styleIds.has(styleTag)) mixWeights.set(styleTag, 1);
+    renderMix();
+  } else {
+    const first = Array.from(mixWeights.keys()).find((tag) => styleIds.has(tag)) || null;
+    mixWeights.clear();
+    chooseStyle(first);
+  }
+}
+
+at("mix-toggle").onclick = () => setMixMode(!mixMode);
+
+const mixPresetButtons = MIX_PRESETS.map(([label, weights, level]) => {
+  const button = pill(label, () => {
+    if (!supportsMix) return;
+    mixWeights.clear();
+    for (const [tag, value] of Object.entries(weights)) {
+      if (styleIds.has(tag)) mixWeights.set(tag, value);
+    }
+    strength.value = String(level);
+    at("strength-value").textContent = Number(strength.value).toFixed(2);
+    setMixMode(true);
+  });
+  button.disabled = true;
+  at("mix-presets").append(button);
+  return { button, weights };
+});
+
 // A style the model does not have (or does not have yet) leaves the choice at "none".
 function chooseStyle(tag) {
+  if (mixMode) {
+    if (tag === null) {
+      mixWeights.clear();
+    } else if (styleIds.has(tag)) {
+      if (mixWeights.has(tag)) mixWeights.delete(tag);
+      else mixWeights.set(tag, 1);
+    }
+    renderMix();
+    return;
+  }
   styleTag = styleIds.has(tag) ? tag : null;
   strength.disabled = styleTag === null;
   const chosen = STYLES.findIndex(([known]) => known === styleTag);
@@ -501,6 +640,7 @@ for (const entry of EXAMPLES) {
   const [label, , tag] = entry;
   at("examples").append(pill(label, () => {
     text.value = exampleText(entry);
+    if (mixMode) setMixMode(false);
     chooseStyle(tag);
     text.focus();
     refreshButton();
@@ -567,11 +707,33 @@ function speakOrStop() {
   if (player) player.begin();
   refreshButton();
   show("Озвучую…", 0);
-  requestStyle = styleTag === null ? NO_STYLE : STYLES.find(([tag]) => tag === styleTag)[1];
-  worker.postMessage({
+  const message = {
     type: "speak", id: requestId, text: text.value, voice: voiceId, speed: Number(speed.value),
-    style: styleTag === null ? 0 : styleIds.get(styleTag), strength: Number(strength.value),
-  });
+    style: 0, strength: Number(strength.value),
+  };
+  if (mixMode && mixWeights.size > 0) {
+    const vector = Array(styleIds.size + 1).fill(0);
+    const active = [];
+    for (const [tag, value] of mixWeights) {
+      if (styleIds.has(tag) && Math.abs(value) > 1e-6) {
+        vector[styleIds.get(tag)] = value;
+        active.push([tag, value]);
+      }
+    }
+    if (active.length) {
+      message.styleWeights = vector;
+      requestStyle = active.map(([tag, value]) => `${styleLabel(tag)} ${formatWeight(value)}`).join(", ");
+      requestSlug = active.map(([tag]) => tag).join("-");
+    } else {
+      requestStyle = NO_STYLE;
+      requestSlug = "plain";
+    }
+  } else {
+    message.style = styleTag === null ? 0 : styleIds.get(styleTag);
+    requestStyle = styleTag === null ? NO_STYLE : styleLabel(styleTag);
+    requestSlug = styleTag === null ? "plain" : styleTag;
+  }
+  worker.postMessage(message);
 }
 speakButton.onclick = speakOrStop;
 
@@ -611,7 +773,7 @@ function onDone(message) {
   clipUrl = URL.createObjectURL(wavFile(message.audio, message.sampleRate));
   audio.setAttribute("src", clipUrl);
   download.setAttribute("href", clipUrl);
-  download.setAttribute("download", `liltts-${styleTag === null ? "plain" : styleTag}.wav`);
+  download.setAttribute("download", `liltts-${mixMode ? requestSlug : (styleTag === null ? "plain" : styleTag)}.wav`);
   // The visitor has already heard the chunks one by one, unless the browser kept them silent.
   if (!player || !player.end()) {
     try {
@@ -670,6 +832,13 @@ function onReady(message) {
     button.disabled = false;
     button.hidden = !styleIds.has(STYLES[place][0]);
   });
+  supportsMix = Boolean(message.styleMix) && styleIds.size > 1;
+  at("mix-bar").hidden = !supportsMix;
+  for (const preset of mixPresetButtons) {
+    const ok = supportsMix && Object.keys(preset.weights).every((tag) => styleIds.has(tag));
+    preset.button.disabled = !ok;
+    preset.button.hidden = !ok;
+  }
   chooseStyle(styleTag);
 
   if (message.parameters) at("f-parameters").textContent = String(message.parameters).replace(/\B(?=(\d{3})+$)/g, " ");
@@ -694,7 +863,7 @@ function onError(message) {
 }
 
 const threads = new URLSearchParams(location.search).get("threads");
-const worker = new Worker("worker.js?v=3" + (threads ? "&threads=" + Number(threads) : ""));
+const worker = new Worker("worker.js?v=4" + (threads ? "&threads=" + Number(threads) : ""));
 worker.onmessage = (event) => {
   const message = event.data;
   if (message.type === "stage") updateStage(message);

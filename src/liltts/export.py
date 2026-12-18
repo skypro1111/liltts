@@ -21,7 +21,7 @@ PHASE_STEPS = 1 << 24       # fractions of a cycle carried from frame to frame a
 
 def input_names(model):
     names = ("tokens", "stress", "voice", "speed", "pitch_shift", "pitch_range")
-    return names + (("style", "style_strength") if model.has_styles else ())
+    return names + (("style", "style_strength", "style_weights") if model.has_styles else ())
 
 
 def synthesis_kernel(fft_size):
@@ -197,13 +197,25 @@ class SingleUtterance(nn.Module):
                 self.register_buffer("flow_noise", noise, persistent=False)
 
     def forward(self, tokens, stress, voice, speed, pitch_shift, pitch_range, *further):
-        """``further``: style id and style strength (used by a model with styles), then the noise if it is external."""
+        """``further``: style id, style strength and style_weights [1, 1 + styles] (for a model with styles),
+        then the noise if it is external. When ``style_weights[:, 1:]`` has any non-zero entry it overrides
+        ``style`` for continuous emotion mixing; all-zero weights fall back to the discrete ``style`` id."""
         model = self.model
         config = model.config
         noise = further[-1] if self.noise_input else None
-        style, style_strength = further[:2] if model.has_styles else (None, None)
+        if model.has_styles:
+            style, style_strength = further[:2]
+            if len(further) >= (4 if self.noise_input else 3):
+                style_weights = further[2]
+            else:
+                style_weights = torch.zeros(1, len(config.style_names) + 1, device=tokens.device, dtype=style_strength.dtype)
+            use_weights = style_weights[:, 1:].abs().sum(dim=1, keepdim=True) > 1e-6
+            one_hot = F.one_hot(style, num_classes=len(config.style_names) + 1).to(style_weights.dtype)
+            eff_style = torch.where(use_weights, style_weights, one_hot)
+        else:
+            style = style_strength = style_weights = use_weights = eff_style = None
 
-        h = model.text_stage(tokens, stress, voice, style, style_strength)
+        h = model.text_stage(tokens, stress, voice, eff_style, style_strength)
         sounding = model.sounding[tokens]
         regions = None
         if model.has_focus:
@@ -218,12 +230,17 @@ class SingleUtterance(nn.Module):
         source = (ends.unsqueeze(1) <= frame.view(1, -1, 1)).long().sum(-1)
 
         frame_focus = regions.gather(1, source) if regions is not None else None
-        style_vec = style_vector(model.frame_stage.style_table, style, style_strength) if (style is not None and config.style_film) else None
-        e = model.frame_stage(h, counts, ends, source, voice, style, style_strength, frame_focus=frame_focus)
+        style_vec = style_vector(model.frame_stage.style_table, eff_style, style_strength) if (eff_style is not None and config.style_film) else None
+        e = model.frame_stage(h, counts, ends, source, voice, eff_style, style_strength, frame_focus=frame_focus)
         g, prosody = model.prosody_stage(e, style_vec=style_vec, frame_focus=frame_focus)
         vowels = model.vowel[tokens].gather(1, source)
-        if style is not None:
-            vowels = vowels & model.style_voices_vowels[style].unsqueeze(1)
+        if eff_style is not None:
+            voiceless = (~model.style_voices_vowels).to(eff_style.dtype)
+            mix_voiceless = (eff_style * voiceless.unsqueeze(0)).sum(dim=1) * style_strength >= 0.3
+            single_voiceless = ~model.style_voices_vowels[style]
+            uw = use_weights.squeeze(1)
+            is_voiceless = (uw & mix_voiceless) | ((~uw) & single_voiceless)
+            vowels = vowels & (~is_voiceless).unsqueeze(1)
         prosody = scale_pitch_range(voice_vowels(prosody, vowels), pitch_range)
         plain, shifted = conditioning(prosody, pitch_shift)
         acoustic = model.acoustic_stage(g, plain, voice=voice, style_vec=style_vec)
@@ -253,7 +270,10 @@ def example_inputs(model, symbols=24):
     one = torch.ones(1)
     inputs = (torch.randint(5, len(SYMBOLS), (1, symbols), generator=generator),
               torch.zeros(1, symbols, dtype=torch.long), torch.zeros(1, dtype=torch.long), one, torch.zeros(1), one)
-    return inputs + ((torch.ones(1, dtype=torch.long), one) if model.has_styles else ())
+    if model.has_styles:
+        weights = torch.zeros(1, len(model.config.style_names) + 1)
+        return inputs + (torch.ones(1, dtype=torch.long), one, weights)
+    return inputs
 
 
 def metadata(model):

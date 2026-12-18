@@ -419,7 +419,8 @@ def test_onnx_graph_of_a_source_filter_model(rows, tmp_path, external):
                 "speed": torch.tensor([1.0 + 0.2 * voice]), "pitch_shift": torch.tensor([0.1 * voice]),
                 "pitch_range": torch.tensor([1.0 + 0.1 * voice])}
         if model.has_styles:
-            feed.update(style=torch.tensor([voice]), style_strength=torch.tensor([1.2]))
+            feed.update(style=torch.tensor([voice]), style_strength=torch.tensor([1.2]),
+                        style_weights=torch.zeros(1, len(model.config.style_names) + 1))
         if not external:
             audio, counts = session.run(None, {name: value.numpy() for name, value in feed.items()})
             again, _ = session.run(None, {name: value.numpy() for name, value in feed.items()})

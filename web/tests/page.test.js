@@ -183,7 +183,7 @@ test("the shape of the file", () => {
 
 test("start-up", () => {
   const page = openPage();
-  assert.equal(page.worker.address, "worker.js?v=3");
+  assert.equal(page.worker.address, "worker.js?v=4");
   assert.deepEqual(page.worker.posted, [{ type: "load" }]);
   assert.equal(page.status(), "Завантаження…");
   assert.equal(page.get("bar").hidden, true);
@@ -220,9 +220,9 @@ test("start-up", () => {
 });
 
 test("the threads parameter goes on to the worker", () => {
-  assert.equal(openPage({ query: "?threads=2" }).worker.address, "worker.js?v=3&threads=2");
-  assert.equal(openPage({ query: "?threads=" }).worker.address, "worker.js?v=3");
-  assert.equal(openPage({ query: "?other=1" }).worker.address, "worker.js?v=3");
+  assert.equal(openPage({ query: "?threads=2" }).worker.address, "worker.js?v=4&threads=2");
+  assert.equal(openPage({ query: "?threads=" }).worker.address, "worker.js?v=4");
+  assert.equal(openPage({ query: "?other=1" }).worker.address, "worker.js?v=4");
 });
 
 test("before the model is ready an example sets its text and no style", () => {
@@ -705,6 +705,52 @@ test("Ctrl+Enter and Cmd+Enter in the text area act as the button", () => {
   press({ metaKey: true });                                 // the voice is sounding: this stops it
   assert.deepEqual(page.players[0].calls, ["begin", "stop"]);
   assert.equal(page.worker.posted.length, 2);
+});
+
+test("emotion mixing sends styleWeights and supports presets and negative weights", () => {
+  const page = openPage();
+  assert.equal(page.get("mix-bar").hidden, true);
+  page.ready({ styleMix: false });
+  assert.equal(page.get("mix-bar").hidden, true, "models without style_weights hide the mix bar");
+
+  const mixPage = openPage();
+  mixPage.ready({ styleMix: true });
+  assert.equal(mixPage.get("mix-bar").hidden, false);
+  assert.equal(mixPage.get("mix-panel").hidden, true);
+
+  mixPage.button("styles", "злість").click();
+  mixPage.get("mix-toggle").click();
+  assert.equal(mixPage.get("mix-panel").hidden, false);
+  assert.equal(mixPage.get("mix-toggle").attributes["aria-expanded"], "true");
+  assert.deepEqual(mixPage.pressed("styles"), ["злість"], "entering mix mode keeps the selected style");
+
+  mixPage.button("styles", "шепіт").click();
+  assert.deepEqual(mixPage.pressed("styles"), ["злість", "шепіт"]);
+  assert.equal(mixPage.get("strength").disabled, false);
+
+  mixPage.get("text").value = "Тихіше, послухай мене.";
+  const sent = mixPage.speak();
+  assert.equal(sent.style, 0);
+  assert.equal(sent.styleWeights.length, PRODUCTION_STYLES.length + 1);
+  assert.equal(sent.styleWeights[2], 1);   // angry = index 2
+  assert.equal(sent.styleWeights[9], 1);   // whispers = index 9
+  mixPage.receive({ type: "done", id: sent.id, audio: new Float32Array(2400), sampleRate: 24000, totalTime: 100, modelTime: 90, phonemeTime: 10 });
+  assert.equal(mixPage.get("m-style").textContent, "злість +1.0, шепіт +1.0");
+  assert.equal(mixPage.get("download").attributes.download, "liltts-angry-whispers.wav");
+
+  // Preset with negative weight: "спокійна радість" (happy +0.9, excited -0.5)
+  mixPage.button("mix-presets", "спокійна радість").click();
+  assert.deepEqual(mixPage.pressed("styles"), ["радість", "захват"]);
+  const sentPreset = mixPage.speak();
+  assert.equal(sentPreset.styleWeights[3], 0.9);   // happy
+  assert.equal(sentPreset.styleWeights[1], -0.5);  // excited
+  assert.equal(sentPreset.strength, 1.2);
+  mixPage.receive({ type: "error", id: sentPreset.id, message: "x" });
+
+  // Clicking "без емоції" clears the mix.
+  mixPage.button("styles", "без емоції").click();
+  assert.deepEqual(mixPage.pressed("styles"), ["без емоції"]);
+  assert.equal(mixPage.get("strength").disabled, true);
 });
 
 test("the stand-in is strict", () => {

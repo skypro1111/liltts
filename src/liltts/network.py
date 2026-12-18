@@ -83,13 +83,11 @@ def style_vector(table, style, strength):
     if style.ndim == 2:
         vectors = style.to(table.weight.dtype) @ table.weight
         active = (style[:, 1:].abs() > 1e-6).sum(dim=1) > 1
-        if bool(active.any()):
-            ref_norm = table.weight[1:].norm(dim=-1).mean().clamp_min(1e-6)
-            cap = 1.6 * ref_norm
-            v_norm = vectors.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-            scale = torch.where(active[:, None] & (v_norm > cap), cap / v_norm, torch.ones_like(v_norm))
-            vectors = vectors * scale
-        vectors = vectors.unsqueeze(1)
+        ref_norm = table.weight[1:].norm(dim=-1).mean().clamp_min(1e-6)
+        cap = 1.6 * ref_norm
+        v_norm = vectors.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        scale = torch.where(active[:, None] & (v_norm > cap), cap / v_norm, torch.ones_like(v_norm))
+        vectors = (vectors * scale).unsqueeze(1)
     else:
         vectors = per_row(table, style)
     return vectors * strength

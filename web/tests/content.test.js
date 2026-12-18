@@ -7,7 +7,9 @@ const path = require("node:path");
 const WEB = path.join(__dirname, "..");
 const HTML = fs.readFileSync(path.join(WEB, "index.html"), "utf8");
 
-const IDS = ["text", "mark", "tempo", "tempo-panel", "tempo-range", "tempo-value", "tempo-insert", "examples", "voices", "styles", "strength", "strength-value", "speed", "speed-value", "speak",
+const IDS = ["text", "mark", "tempo", "tempo-panel", "tempo-range", "tempo-value", "tempo-insert", "examples", "voices", "styles",
+             "mix-bar", "mix-toggle", "mix-panel", "mix-presets", "mix-rows", "mix-hint",
+             "strength", "strength-value", "speed", "speed-value", "speak",
              "status", "bar", "stages", "result", "audio", "download", "m-audio", "m-time", "m-speed", "m-style", "phonemes",
              "f-parameters", "f-size", "f-styles", "f-voices", "laugh-note"];
 

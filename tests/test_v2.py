@@ -135,13 +135,19 @@ def test_v2_onnx_export_and_ort_parity(tmp_path):
     export_onnx(model, path)
     sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
     g = torch.Generator().manual_seed(5)
-    for length, st in ((9, 0), (17, 1), (28, 3)):
+    n_styles = len(model.config.style_names) + 1
+    for length, st, sw in (
+        (9, 0, torch.zeros(1, n_styles)),
+        (17, 1, torch.zeros(1, n_styles)),
+        (28, 3, torch.zeros(1, n_styles)),
+        (19, 0, torch.tensor([[0.0, 0.9, -0.5, 0.8][:n_styles]], dtype=torch.float32)),
+    ):
         tokens = torch.randint(5, 110, (1, length), generator=g)
         feed = {
             "tokens": tokens, "stress": torch.zeros_like(tokens), "voice": torch.tensor([1]),
             "speed": torch.tensor([1.0]), "pitch_shift": torch.tensor([0.0]),
             "pitch_range": torch.tensor([1.0]), "style": torch.tensor([st]),
-            "style_strength": torch.tensor([1.3]),
+            "style_strength": torch.tensor([1.3]), "style_weights": sw,
         }
         with torch.no_grad():
             pt_audio, pt_dur = single(*feed.values())

@@ -185,6 +185,7 @@ async function load() {
   post({
     type: "ready", styles: config.styles || [], voices: config.voices, sampleRate: config.sample_rate,
     parameters: config.parameters, files: config.files, step: config.step,
+    styleMix: (config.inputs || []).includes("style_weights"),
     loadTime: performance.now() - started, threads: ort.env.wasm.numThreads,
   });
 }
@@ -359,6 +360,17 @@ function feeds(phonemes, request) {
   if (config.inputs.includes("style")) {                  // a model without styles has neither input
     feed.style = whole(request.style || 0);
     feed.style_strength = real(request.strength === undefined ? 1 : request.strength);
+  }
+  if (config.inputs.includes("style_weights")) {
+    const count = (config.styles || []).length + 1;
+    const weights = new Float32Array(count);
+    if (Array.isArray(request.styleWeights)) {
+      for (let i = 1; i < Math.min(count, request.styleWeights.length); i++) {
+        const value = Number(request.styleWeights[i]);
+        if (Number.isFinite(value)) weights[i] = value;
+      }
+    }
+    feed.style_weights = new ort.Tensor("float32", weights, [1, count]);
   }
   return feed;
 }
