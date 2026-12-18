@@ -32,6 +32,13 @@ def states(model, batch):
     return passed.acoustic_states, passed.frame_mask
 
 
+def states_with_prosody(model, batch, head_prosody="recorded"):
+    own = torch.zeros(batch["symbol_ids"].shape[0], dtype=torch.bool, device=batch["symbol_ids"].device)
+    passed = model.recorded_pass(batch, 0.0, recorded=own, tests=False)
+    prosody = passed.condition if head_prosody == "own" else batch["prosody_frames"]
+    return passed.acoustic_states, passed.frame_mask, prosody
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("checkpoint", type=Path); parser.add_argument("data", type=Path); parser.add_argument("output", type=Path)
@@ -43,6 +50,12 @@ def main():
     parser.add_argument("--seed", type=int, help="seed of the head's first weights (default: not fixed)")
     parser.add_argument("--cache-states", action="store_true", help="compute the frozen model's states once for every recording "
                         "(scripts/frozen_states.py) instead of at every step")
+    parser.add_argument("--head-prosody", choices=("recorded", "own"), default="recorded",
+                        help="prosody triple fed to the mel head (own matches synthesis)")
+    parser.add_argument("--batch-frames", type=int, default=9000)
+    parser.add_argument("--max-batch", type=int, default=32)
+    parser.add_argument("--bf16", action="store_true")
+    parser.add_argument("--eval-limit", type=int, default=0)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     if args.seed is not None:
@@ -78,12 +91,13 @@ def main():
         sums = {}
         with torch.no_grad():
             for data in held:
-                for index in range(len(data)):
+                limit = min(len(data), args.eval_limit) if args.eval_limit else len(data)
+                for index in range(limit):
                     item = data[index]
                     batch = assemble([item], device)
-                    acoustic, mask = states(model, batch)
+                    acoustic, mask, prosody = states_with_prosody(model, batch, args.head_prosody)
                     target = feature(batch["waveform"])[..., :mask.shape[1]].transpose(1, 2)
-                    values = {"head": float((head(acoustic, batch["prosody_frames"], mask) - target).abs().mean())}
+                    values = {"head": float((head(acoustic, prosody, mask) - target).abs().mean())}
                     if ceiling:
                         wave = batch["waveform"]
                         fake = vocoder.waveforms(feature(wave).transpose(1, 2))
@@ -99,27 +113,30 @@ def main():
     print(json.dumps({"step": 0, "head_parameters": sum(p.numel() for p in head.parameters()), "held_out": evaluate(ceiling=True)}), flush=True)
     data = SpeechDataset(args.data / "annotations" / "train.jsonl", c, **options)
     data.warm_up(range(len(data)), threads=args.workers)
-    sampler = LengthGroupedSampler(data.frames, 9000, 32, 1)
+    sampler = LengthGroupedSampler(data.frames, args.batch_frames, args.max_batch, 1)
     cached = None
-    if args.cache_states:
+    if args.cache_states and args.head_prosody == "recorded":
         cached = cache_states(states, model, data, assemble, device)
-        probe = LengthGroupedSampler(data.frames, 9000, 32, 2)
+        probe = LengthGroupedSampler(data.frames, args.batch_frames, args.max_batch, 2)
         print(json.dumps({"cached_states": len(cached), **compare(states, model, cached, data, assemble, [next(probe) for _ in range(8)], device)}), flush=True)
     optimizer = torch.optim.AdamW(head.parameters(), args.lr, betas=(0.8, 0.99), weight_decay=0.01)
+    use_bf16 = bool(args.bf16 and str(device).startswith("cuda"))
     started, running = time.time(), 0.0
     for step in range(1, args.steps + 1):
         for group in optimizer.param_groups:
             group["lr"] = args.lr * min(1.0, step / 500) * (0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * step / args.steps)))
         indices = next(sampler)
         batch = assemble([data[i] for i in indices], device)
-        with torch.no_grad():
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             if cached is None:
-                acoustic, mask = states(model, batch)
+                acoustic, mask, prosody = states_with_prosody(model, batch, args.head_prosody)
             else:
                 mask = frame_mask(batch)
                 acoustic = batch_states(cached, indices, mask)
-            target = feature(batch["waveform"])[..., :mask.shape[1]].transpose(1, 2)
-        loss = ((head(acoustic, batch["prosody_frames"], mask) - target).abs().mean(-1) * mask).sum() / mask.sum()
+                prosody = batch["prosody_frames"]
+            target = feature(batch["waveform"].float())[..., :mask.shape[1]].transpose(1, 2)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            loss = ((head(acoustic, prosody, mask) - target).abs().mean(-1) * mask).sum() / mask.sum()
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         nn.utils.clip_grad_norm_(head.parameters(), 10.0)

@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .network import conditioning, frame_counts, scale_pitch_range, voice_vowels
+from .network import conditioning, frame_counts, scale_pitch_range, style_vector, voice_vowels
 from .sourcefilter import EXTRA_SUBFRAMES, LOG_MAGNITUDE_BOUNDS
 from .text import FRONTEND_IDENTITY, SYMBOLS, frontend_fingerprint
 
@@ -163,6 +163,16 @@ def focus_marks(scores, sounding, closing):
     return (sounding & (word == first_best) & (words_in_sentence > 1)).long()
 
 
+def focus_regions_single(marks, closing):
+    """ONNX-friendly ``network.focus_regions`` for one unpadded row [N] (no cummax, no loops)."""
+    sent = F.pad(closing[:-1].long(), (1, 0), value=0).cumsum(0)
+    idx = torch.arange(marks.shape[0], device=marks.device)
+    same_before = (sent.unsqueeze(0) == sent.unsqueeze(1)) & (idx.unsqueeze(1) < idx.unsqueeze(0))
+    seen = (((marks > 0).unsqueeze(1) & same_before).long().sum(dim=0)) > 0
+    return torch.where(marks > 0, torch.ones_like(marks),
+                       torch.where(seen & ~closing, torch.full_like(marks, 2), torch.zeros_like(marks)))
+
+
 class SingleUtterance(nn.Module):
     """Sections of the network for one unpadded row with tensor-only arithmetic.
 
@@ -180,41 +190,56 @@ class SingleUtterance(nn.Module):
             kernel, envelope_kernel = synthesis_kernel(model.config.wave_fft_size)
             self.register_buffer("kernel", kernel, persistent=False)
             self.register_buffer("envelope_kernel", envelope_kernel, persistent=False)
+            if model.config.flow_head:
+                gen = torch.Generator().manual_seed(model.mel_stage.seed)
+                # Stored as fp16 (~600 KB) so ONNX CPU, WebAssembly and PyTorch share deterministic noise.
+                noise = torch.randn(1, model.config.mel_band_count, model.config.frame_limit + 4, generator=gen).half()
+                self.register_buffer("flow_noise", noise, persistent=False)
 
     def forward(self, tokens, stress, voice, speed, pitch_shift, pitch_range, *further):
         """``further``: style id and style strength (used by a model with styles), then the noise if it is external."""
         model = self.model
+        config = model.config
         noise = further[-1] if self.noise_input else None
         style, style_strength = further[:2] if model.has_styles else (None, None)
 
         h = model.text_stage(tokens, stress, voice, style, style_strength)
         sounding = model.sounding[tokens]
+        regions = None
         if model.has_focus:
             marks = focus_marks(model.focus_stage.scores(h)[0], sounding[0], model.closing[tokens][0])
             h = model.focus_stage(h, marks.unsqueeze(0))
+            if config.prosody_focus:
+                regions = focus_regions_single(marks, model.closing[tokens][0]).unsqueeze(0)
 
         counts = frame_counts(model.timing_stage(h), sounding, speed, exact=False)
         ends = counts.cumsum(1)
         frame = torch.arange(ends[0, -1], device=tokens.device)
         source = (ends.unsqueeze(1) <= frame.view(1, -1, 1)).long().sum(-1)
 
-        e = model.frame_stage(h, counts, ends, source, voice, style, style_strength)
-        g, prosody = model.prosody_stage(e)
+        frame_focus = regions.gather(1, source) if regions is not None else None
+        style_vec = style_vector(model.frame_stage.style_table, style, style_strength) if (style is not None and config.style_film) else None
+        e = model.frame_stage(h, counts, ends, source, voice, style, style_strength, frame_focus=frame_focus)
+        g, prosody = model.prosody_stage(e, style_vec=style_vec, frame_focus=frame_focus)
         vowels = model.vowel[tokens].gather(1, source)
         if style is not None:
             vowels = vowels & model.style_voices_vowels[style].unsqueeze(1)
         prosody = scale_pitch_range(voice_vowels(prosody, vowels), pitch_range)
         plain, shifted = conditioning(prosody, pitch_shift)
-        acoustic = model.acoustic_stage(g, plain)
-        if model.config.source_filter:
+        acoustic = model.acoustic_stage(g, plain, voice=voice, style_vec=style_vec)
+        if config.source_filter:
             # The shift moves the pulse train directly; the acoustic stage saw the unshifted pitch.
             audio = self.source_filter(acoustic, model.pitch_hz(prosody[..., 0] + pitch_shift), noise)
             return audio[0].unsqueeze(0), counts.view_as(tokens)
-        mel = model.mel_stage(acoustic, shifted)
+        if config.flow_head:
+            flow_noise = self.flow_noise.to(acoustic.dtype) if noise is None else noise
+            mel = model.mel_stage(acoustic, shifted, noise=flow_noise)
+        else:
+            mel = model.mel_stage(acoustic, shifted)
 
         magnitude, phase = model.wave_stage(mel)
         spectrum = torch.cat((magnitude * phase.cos(), magnitude * phase.sin()), dim=-1).transpose(1, 2)
-        shift, half = model.config.frame_shift_samples, model.config.wave_fft_size // 2
+        shift, half = config.frame_shift_samples, config.wave_fft_size // 2
         overlapped = F.conv_transpose1d(spectrum, self.kernel, stride=shift)
         envelope = F.conv_transpose1d(torch.ones_like(spectrum[:, :1]), self.envelope_kernel, stride=shift)
         audio = (overlapped / envelope.clamp(min=ENVELOPE_FLOOR))[:, 0, half:-half]

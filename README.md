@@ -2,9 +2,10 @@
 
 **English** | [Українська](README.uk.md)
 
-A small Ukrainian text-to-speech model with emotions: two voices, twelve style tags, laughter
-written into the text. About 14 million parameters with the vocoder; it speaks faster than real
-time on a CPU and runs entirely in the browser.
+A small Ukrainian text-to-speech model with emotions: two voices, twelve style tags (and
+continuous emotion mixing), explicit and automatic logical stress, and laughter written into
+the text. About 16.8 million parameters with the flow-matching head and vocoder (~65 MB); it
+speaks ~30× faster than real time on a CPU (ONNX Runtime) and runs entirely in the browser.
 
 - **Demo** (runs in your browser, nothing is sent anywhere): https://tts.skravchenko.dev
 - **Model weights:** https://huggingface.co/skypro1111/liltts
@@ -15,9 +16,27 @@ This repository holds everything around the model: speaking from the command lin
 Python, export to ONNX and to a static browser page, preparation of recordings, and training.
 
 The model turns text into symbols (rule-based grapheme-to-phoneme conversion with automatic
-stress), predicts how many frames each symbol lasts, predicts pitch, voicing and energy, then
-log-mel frames, and renders the waveform with an inverse STFT. A checkpoint holds one or more
-voices and, optionally, style tags. Output is mono, 24 kHz.
+stress), encodes them with a looped transformer (3 recurrent passes), predicts how many frames
+each symbol lasts, predicts pitch, voicing and energy with frame-level logical focus and FiLM
+style conditioning, refines log-mel spectrograms via a compact 2.6M flow-matching decoder
+(`SmallFlowDecoder`), and renders the 24 kHz mono waveform with a fine-tuned Vocos GAN vocoder.
+
+### What's new in v2
+
+- **No metallic reverb on whispers, laughter, or loud speech:** a compact 2.6M ConvNeXt
+  conditional flow-matching stage (`SmallFlowDecoder`, 10 Euler steps) sits between the coarse
+  mel head and Vocos, followed by Vocos 384×8 GAN fine-tuning (`--mrd 0.5`, no `--gvar`).
+- **Looped Transformer prosody:** `text_loops=3` (4×3=12 effective encoder depth) and
+  `prosody_loops=3` (2×3=6 effective prosody depth) with input injection and loop-step
+  embeddings (+224K params total) for smoother phrasing and natural sentence endings.
+- **Stronger & mixable emotions (`style_film`):** FiLM conditioning across prosody and acoustic
+  stages, plus continuous emotion vector mixing (positive and negative weights) and clean
+  high-intensity delivery (`--style-strength` up to `1.5–2.0`).
+- **Logical sentence stress (`*word*` + text-trained scorer):** `prosody_focus` adds explicit
+  pre-focal / focused / post-focal modulation, and the focus scorer is fine-tuned on clean
+  Ukrainian text so automatic emphasis works even without `*...*` markers.
+- **v1 weights preserved:** the original 14M v1 release remains available on Hugging Face under
+  the `v1` tag (`hf download skypro1111/liltts liltts.pt --revision v1`).
 
 liltts was inspired by [tiny-voca](https://github.com/n4ze3m/tiny-voca), FastSpeech, Vocos and
 other work that we took as examples; see [Licence and credits](#licence-and-credits).
@@ -32,6 +51,8 @@ hf download skypro1111/liltts liltts.pt --local-dir .      # or download the fil
 
 liltts speak --checkpoint liltts.pt --text "Добрий вечір! Як справи?" --output hello.wav
 liltts speak --checkpoint liltts.pt --text "Я так довго на це чекала!" --voice Siren --style happy --output happy.wav
+liltts speak --checkpoint liltts.pt --text "Послухай мене уважно. Ти дуже пошкодуєш." --voice Siren --style "angry:0.9,whispers:0.9" --style-strength 1.4 --output mix.wav
+liltts speak --checkpoint liltts.pt --text "Я *вчора* купила нову машину, а не сьогодні." --voice Siren --output focus.wav
 liltts speak --checkpoint liltts.pt --text "Ха-ха-ха! Оце так новина." --voice Boyd --style laughing --output laugh.wav
 ```
 
@@ -62,8 +83,13 @@ liltts speak --checkpoint liltts.pt --text . --output . --list-voices
 - Numbers, dates and common abbreviations are read out; stress is placed automatically.
 - A stress mark `ˈ` (or a combining acute, `за́мок`) after a vowel fixes the stress of that word;
   `--no-auto-stress` (or `LILTTS_AUTO_STRESS=0`) keeps only such marks.
+- `--style`: a single style name (`angry`) or a weighted mix (`"angry:0.9,whispers:0.9"`,
+  negative weights such as `"happy:0.9,excited:-0.5"` are also supported).
 - `--style-strength`: 1 is how the tag sounds in the recordings, less is calmer, more is stronger
-  (above about 1.5 the voice may get a metallic tint).
+  (in v2, `1.3–1.5` already delivers strong emotion cleanly without metallic artifacts).
+- Logical sentence stress: wrap a word in `*asterisks*` (`Я *вчора* купила нову машину.`) to
+  emphasise it explicitly, or leave them out for automatic focus prediction (`--focus-strength`
+  scales emphasis; defaults to `1.0` automatic, `1.5` with `*word*`).
 - Laughter is written in the text: `ха-ха-ха` aloud, `хе-хе` a chuckle, `х-х` a breath without voice.
 - `--speed` is a factor, `--pitch-offset` is in natural-log frequency units (about 0.058 per
   semitone), `--pitch-span` widens or narrows the melody. `python -m liltts` works like `liltts`.
@@ -89,6 +115,11 @@ sf.write("surprised.wav", samples, model.config.sampling_rate_hz)
 # float32 samples, peak-limited to 0.99; model.config.voice_names and .style_names list the choices
 
 samples, _ = speak(model, "Слухай уважно: [speed=0.7]двері зачиняються о шостій[/speed]. Не спізнись!", "Siren")
+
+# Continuous emotion mixing (positive and negative weights) and explicit *word* logical focus:
+samples, _ = speak(model, "Послухай мене уважно. Ти дуже пошкодуєш.", "Siren",
+                   style={"angry": 0.9, "whispers": 0.9}, style_strength=1.4)
+samples, _ = speak(model, "Я *вчора* купила нову машину, а не сьогодні.", "Siren")
 ```
 
 `synthesize(model, phonemes, voice, speed=[...])` takes a factor for every symbol of one utterance.
@@ -332,6 +363,27 @@ VOCODER=runs/vocoder-384x8/vocoder-1000000.pt CRITICS=runs/vocoder-384x8/last.pt
 scripts/train_uk.sh base --steps 104000
 scripts/train_emotion.sh runs/emotion data/emotion 208000 --start-from runs/base/last.pt --other-data --new-voices-from Alice
 
+# Full v2 pipeline from scratch (Looped Transformer + style_film + prosody_focus + text focus scorer
+# + L1 MelStage + SmallFlowDecoder + Vocos 384x8 GAN + subset-voices):
+VOCODER=runs/vocoder-384x8/vocoder-1000000.pt CRITICS=runs/vocoder-384x8/last.pt \
+    bash scripts/two_voices/run_v2.sh
+
+# Individual v2 generator / focus steps:
+python scripts/train_focus_scorer.py runs/two-v2/acoustic/inference.pt data/text_focus_uk.jsonl \
+    --output runs/two-v2/acoustic/inference-focus.pt --epochs 15
+python scripts/train_mel_head.py runs/two-v2/acoustic/inference-focus.pt data/two runs/two-v2/head \
+    --head 256x4 --vocoder runs/vocoder-384x8/vocoder-1000000.pt --head-prosody own --steps 15000 --bf16
+python scripts/train_flow_head.py runs/two-v2/acoustic/inference-focus.pt data/two runs/two-v2/flow \
+    --mu runs/two-v2/head/head.pt --small --head-prosody own --steps 40000 --bf16
+python scripts/finetune_generator.py runs/two-v2/acoustic/inference-focus.pt data/two runs/two-v2/vocoder_gan \
+    --flow runs/two-v2/flow/flow.pt --flow-steps 10 --vocoder 384x8 \
+    --vocoder-init runs/vocoder-384x8/vocoder-1000000.pt --critics runs/vocoder-384x8/last.pt \
+    --head-prosody own --mrd 0.5 --ssim 0 --gvar 0 --lr 1e-4 --steps 15000 --bf16
+python scripts/attach_generator.py --model runs/two-v2/acoustic/inference-focus.pt \
+    --flow runs/two-v2/flow/flow.pt --vocoder runs/two-v2/vocoder_gan/vocoder.pt \
+    --output runs/two-v2/inference.pt
+
+# v1 two-voice pipeline from a base model (kept for reference):
 # Two tagged voices from a base model, stage by stage or in one go (BASE, VOCODER, CRITICS, DATA, RUN,
 # VOICES_TABLE, STEPS, ... are environment variables; see the head of the script).
 bash scripts/two_voices/run.sh data        # each voice's data, then one folder

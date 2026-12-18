@@ -31,7 +31,7 @@ from liltts.dataset import SpeechDataset
 from liltts.network import conditioning
 from liltts.text import phonemize
 from frozen_states import batch_states, cache_states, compare, frame_mask
-from generator_parts import acoustic_parameters, new_head, new_vocoder, pretrained_vocoder
+from generator_parts import acoustic_parameters, head_sizes, is_small_flow, new_flow_head, new_head, new_vocoder, pretrained_vocoder
 
 TEXT = "Майстер забив цвях прямо в трубу, і в сусідів знизу тече стеля, а він мені розказує, що труба була стара."
 
@@ -41,6 +41,13 @@ def states(model, batch):
     own = torch.zeros(batch["symbol_ids"].shape[0], dtype=torch.bool, device=batch["symbol_ids"].device)
     passed = model.recorded_pass(batch, 0.0, recorded=own, tests=False)
     return passed.acoustic_states, passed.frame_mask
+
+
+def states_with_prosody(model, batch, head_prosody="recorded"):
+    own = torch.zeros(batch["symbol_ids"].shape[0], dtype=torch.bool, device=batch["symbol_ids"].device)
+    passed = model.recorded_pass(batch, 0.0, recorded=own, tests=False)
+    prosody = passed.condition if head_prosody == "own" else batch["prosody_frames"]
+    return passed.acoustic_states, passed.frame_mask, prosody
 
 
 def write(path, wave, rate, rms=0.06):
@@ -109,12 +116,21 @@ def main():
     parser.add_argument("checkpoint"); parser.add_argument("data", type=Path); parser.add_argument("output", type=Path)
     parser.add_argument("--strengths", type=Path); parser.add_argument("--voice", default="Siren")
     parser.add_argument("--tags", nargs="*", default=["", "angry", "whispers", "shouting", "sad", "happy"])
-    parser.add_argument("--head", type=Path, required=True); parser.add_argument("--head-width", type=int, default=256)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--head", type=Path)
+    group.add_argument("--flow", type=Path, help="frozen FlowMelStage checkpoint (flow.pt): only the vocoder is fine-tuned")
+    parser.add_argument("--flow-steps", type=int, default=10)
+    parser.add_argument("--head-prosody", choices=("recorded", "own"), default="recorded")
+    parser.add_argument("--head-width", type=int, default=256)
     parser.add_argument("--head-layers", type=int, default=4)
     parser.add_argument("--vocoder", default="pretrained"); parser.add_argument("--vocoder-init", type=Path)
     parser.add_argument("--steps", type=int, default=30000); parser.add_argument("--disc-warmup", type=int, default=2000)
     parser.add_argument("--lr", type=float, default=2e-4); parser.add_argument("--head-weight", type=float, default=5.0)
     parser.add_argument("--checkpoint-every", type=int, default=5000)
+    parser.add_argument("--batch-frames", type=int, default=6000)
+    parser.add_argument("--max-batch", type=int, default=16)
+    parser.add_argument("--eval-limit", type=int, default=0)
+    parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--critics", type=Path); parser.add_argument("--mrd", type=float, default=1.0)
     parser.add_argument("--ssim", type=float, default=0.0, help="weight of the structure term on the head's spectrogram (GrainSpeech: 1)")
@@ -131,8 +147,21 @@ def main():
     c = model.config
     for p in model.parameters():
         p.requires_grad_(False)
-    head = new_head(c, args.head_width, args.head_layers, 100).to(device)
-    head.load_state_dict(torch.load(args.head, map_location=device, weights_only=True))
+    use_flow = args.flow is not None
+    if use_flow:
+        saved = torch.load(args.flow, map_location="cpu", weights_only=True)
+        flow_state = saved.get("ema", saved.get("flow", saved))
+        sizes = head_sizes(flow_state)
+        mu_stage = new_head(c, sizes["mel_stage_width"], sizes["mel_stage_blocks"], sizes["mel_band_count"])
+        head = new_flow_head(c, mu_stage, bands=sizes["mel_band_count"], small=bool(saved.get("small", is_small_flow(flow_state)))).to(device)
+        head.load_state_dict(flow_state)
+        head.steps = args.flow_steps
+        for p in head.parameters():
+            p.requires_grad_(False)
+        head.eval()
+    else:
+        head = new_head(c, args.head_width, args.head_layers, 100).to(device)
+        head.load_state_dict(torch.load(args.head, map_location=device, weights_only=True))
     # mel [B, T, 100] -> wave [B, (T - 1) * HOP]; with a slice of frames only those are rendered
     vocoder = (pretrained_vocoder() if args.vocoder == "pretrained" else new_vocoder(args.vocoder)).to(device)
     if args.vocoder_init:
@@ -149,7 +178,7 @@ def main():
     count = lambda module: sum(p.numel() for p in module.parameters())
     print(json.dumps({"acoustic": acoustic_parameters(model), "head": count(head), "vocoder": count(vocoder),
                       "total_inference": acoustic_parameters(model) + count(head) + count(vocoder)}), flush=True)
-    generator_parameters = list(head.parameters()) + list(vocoder.parameters())
+    generator_parameters = list(vocoder.parameters()) if use_flow else (list(head.parameters()) + list(vocoder.parameters()))
     critic_parameters = list(periods.parameters()) + list(resolutions.parameters())
     optimizer = torch.optim.AdamW(generator_parameters, args.lr, betas=(0.8, 0.9))
     critic_optimizer = torch.optim.AdamW(critic_parameters, args.lr, betas=(0.8, 0.9))
@@ -163,20 +192,23 @@ def main():
         """Mel distance between the recording and the whole chain on recorded durations and pitch."""
         head.eval(); vocoder.eval()
         total, parts = 0.0, [0.0, 0.0, 0.0]
+        limit = min(len(held), args.eval_limit) if args.eval_limit else len(held)
         with torch.no_grad():
-            for index in range(len(held)):
+            for index in range(limit):
                 batch = assemble([held[index]], device)
-                acoustic, mask = states(model, batch)
-                drawn = head(acoustic, batch["prosody_frames"], mask)
+                acoustic, mask, prosody = states_with_prosody(model, batch, args.head_prosody)
+                drawn = head(acoustic, prosody, mask)
                 fake = vocoder.waveforms(drawn)
                 total += float(mel_loss(fake, batch["waveform"][:, :fake.shape[1]]))
                 target = feature(batch["waveform"])[..., :mask.shape[1]].transpose(1, 2)
                 structure, texture = grain_losses(drawn, target, mask)
                 for k, value in enumerate(((drawn - target).abs().mean(), structure, texture)):
                     parts[k] += float(value)
-        head.train(); vocoder.train()
-        print(json.dumps({"held_out_head": dict(zip(("l1", "structure", "texture"), (round(v / len(held), 4) for v in parts)))}), flush=True)
-        return round(total / len(held), 4)
+        if not use_flow:
+            head.train()
+        vocoder.train()
+        print(json.dumps({"held_out_head": dict(zip(("l1", "structure", "texture"), (round(v / max(1, limit), 4) for v in parts)))}), flush=True)
+        return round(total / max(1, limit), 4)
 
     def render(directory):
         head.eval(); vocoder.eval()
@@ -190,18 +222,21 @@ def main():
                 _, _, info = model(tokens, stress, torch.tensor([tokens.shape[1]], device=device), speaker, style=style)
                 mel = head(captured["acoustic"], conditioning(info.prosody, 0.0)[1], info.frame_mask)
                 write(directory / f"{tag or 'none'}.wav", vocoder.waveforms(mel)[0], c.sampling_rate_hz)
-        head.train(); vocoder.train()
+        if not use_flow:
+            head.train()
+        vocoder.train()
 
     print(json.dumps({"step": 0, "held_out_mel": held_out()}), flush=True)
     data = SpeechDataset(args.data / "annotations" / "train.jsonl", c, **options)
     data.warm_up(range(len(data)), threads=16)
-    sampler = LengthGroupedSampler(data.frames, 6000, 16, 7)
+    sampler = LengthGroupedSampler(data.frames, args.batch_frames, args.max_batch, 7)
     chooser = torch.Generator().manual_seed(11)
     cached = None
-    if args.cache_states:
-        cached = cache_states(states, model, data, assemble, device, 6000, 16)
-        probe = LengthGroupedSampler(data.frames, 6000, 16, 2)
+    if args.cache_states and args.head_prosody == "recorded":
+        cached = cache_states(states, model, data, assemble, device, args.batch_frames, args.max_batch)
+        probe = LengthGroupedSampler(data.frames, args.batch_frames, args.max_batch, 2)
         print(json.dumps({"cached_states": len(cached), **compare(states, model, cached, data, assemble, [next(probe) for _ in range(8)], device)}), flush=True)
+    use_bf16 = bool(args.bf16 and str(device).startswith("cuda"))
     started, running = time.time(), {}
     for step in range(1, args.steps + 1):
         rate = args.lr * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / args.steps)))
@@ -209,16 +244,22 @@ def main():
             group["lr"] = rate
         indices = next(sampler)
         batch = assemble([data[i] for i in indices], device)
-        with torch.no_grad():
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             if cached is None:
-                acoustic, mask = states(model, batch)
+                acoustic, mask, prosody = states_with_prosody(model, batch, args.head_prosody)
             else:
                 mask = frame_mask(batch)
                 acoustic = batch_states(cached, indices, mask)
-            target = feature(batch["waveform"])[..., :mask.shape[1]].transpose(1, 2)
-        predicted = head(acoustic, batch["prosody_frames"], mask)
+                prosody = batch["prosody_frames"]
+            target = feature(batch["waveform"].float())[..., :mask.shape[1]].transpose(1, 2)
+            if use_flow:
+                predicted = head(acoustic, prosody, mask, seed=step).float()
+        if not use_flow:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                predicted = head(acoustic, prosody, mask).float()
         piece, real = crops(predicted, batch["waveform"], batch["frames_per_row"], chooser)
-        fake = vocoder.waveforms(piece, slice(CONTEXT, CONTEXT + SEGMENT))
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            fake = vocoder.waveforms(piece, slice(CONTEXT, CONTEXT + SEGMENT)).float()
         # discriminators
         real_p, fake_p, _, _ = periods(y=real, y_hat=fake.detach())
         real_r, fake_r, _, _ = resolutions(y=real, y_hat=fake.detach())
@@ -241,8 +282,8 @@ def main():
             wave_mel = mel_loss(fake, real)
             head_mel = ((predicted - target).abs().mean(-1) * mask).sum() / mask.sum()
             gan = gan_p / len(list_p) + args.mrd * gan_r / len(list_r)
-            loss = gan + match + 45 * wave_mel + args.head_weight * head_mel
-            if args.ssim or args.gvar:
+            loss = gan + match + 45 * wave_mel + (0.0 if use_flow else args.head_weight * head_mel)
+            if not use_flow and (args.ssim or args.gvar):
                 structure, texture = grain_losses(predicted, target, mask)
                 loss = loss + args.head_weight * (args.ssim * structure + args.gvar * texture)
                 terms.update(structure=structure.item(), texture=texture.item())

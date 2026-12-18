@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from liltts.config import NEURAL, Config
+from liltts.flow import FlowMelStage
 from liltts.network import MelStage, WaveStage
 
 WAVEFORM_PARTS = ("source_filter_stage.", "mel_stage.", "wave_stage.")
@@ -23,9 +24,20 @@ def blocks(state, prefix="layers."):
 
 
 def head_sizes(state):
-    """The configuration keys of a mel stage, read from its tensors."""
-    return {"mel_stage_width": state["input_projection.weight"].shape[0], "mel_stage_blocks": blocks(state),
-            "mel_band_count": state["band_projection.weight"].shape[0]}
+    """The configuration keys of a mel stage (plain or flow), read from its tensors."""
+    prefix = "mu_stage." if "mu_stage.input_projection.weight" in state else ""
+    return {"mel_stage_width": state[f"{prefix}input_projection.weight"].shape[0],
+            "mel_stage_blocks": blocks(state, f"{prefix}layers."),
+            "mel_band_count": state[f"{prefix}band_projection.weight"].shape[0]}
+
+
+def is_small_flow(state):
+    return "decoder.blocks.0.depth.weight" in state
+
+
+def new_flow_head(config, mu_stage, bands=100, small=False):
+    """A fresh FlowMelStage wrapping ``mu_stage``."""
+    return FlowMelStage(config.model_width, mu_stage, bands=bands, small=small)
 
 
 def vocoder_sizes(state):

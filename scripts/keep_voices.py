@@ -23,8 +23,9 @@ def main():
     if missing or len(set(args.voices)) != len(args.voices):
         raise SystemExit(f"--voices must be distinct voices of {old}")
     tables = [name for name, tensor in state["model"].items() if tensor.ndim == 2 and tensor.shape[0] == len(old) and "voice_table" in name]
-    if sorted(tables) != sorted(VOICE_TABLES):
-        raise SystemExit(f"expected the two voice tables, found {tables}")
+    required = {"text_stage.voice_table.weight", "frame_stage.voice_table.weight"}
+    if not (required <= set(tables) <= set(VOICE_TABLES)):
+        raise SystemExit(f"expected voice tables in {VOICE_TABLES}, found {tables}")
     state = subset_voices(state, args.voices)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save(state, args.output)

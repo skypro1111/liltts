@@ -7,7 +7,9 @@ from .text import SYMBOLS
 
 NEURAL, SOURCE_FILTER = "neural", "source_filter"
 # Written only when they differ from these values.
-_OPTIONAL = {"style_names": (), "voiceless_style_names": (), "has_focus_word": False, "mel_detail_frames": 0}
+_OPTIONAL = {"style_names": (), "voiceless_style_names": (), "has_focus_word": False, "mel_detail_frames": 0,
+              "text_loops": 1, "prosody_loops": 1, "style_film": False, "prosody_focus": False,
+              "acoustic_voices": False, "flow_head": False, "flow_small": False}
 # A source-filter model is written without any trace of the other method.
 _NEURAL_ONLY = ("waveform_method", "mel_stage_width", "mel_stage_blocks", "mel_band_count", "wave_fft_size",
                 "wave_stage_width", "wave_stage_blocks")
@@ -26,6 +28,8 @@ class Config:
     text_blocks: int = 4
     prosody_blocks: int = 2
     acoustic_blocks: int = 5
+    text_loops: int = 1
+    prosody_loops: int = 1
     timing_width: int = 128
     symbol_limit: int = 512
     frame_limit: int = 3000
@@ -40,7 +44,12 @@ class Config:
     mel_detail_frames: int = 0
     style_names: tuple = ()
     voiceless_style_names: tuple = ()
+    style_film: bool = False
     has_focus_word: bool = False
+    prosody_focus: bool = False
+    acoustic_voices: bool = False
+    flow_head: bool = False
+    flow_small: bool = False
     # Training and analysis settings: carried along, never read at inference.
     analysis_fft_size: int = 1024
     analysis_mel_bands: int = 80
@@ -88,7 +97,7 @@ class Config:
                 "style_names must be unique non-empty strings")
         require(set(self.voiceless_style_names) <= set(self.style_names),
                 "voiceless_style_names must be taken from style_names")
-        for name in ("text_blocks", "prosody_blocks", "acoustic_blocks"):
+        for name in ("text_blocks", "prosody_blocks", "acoustic_blocks", "text_loops", "prosody_loops"):
             require(getattr(self, name) >= 1, f"{name} must be positive")
         require(self.block_conv_taps % 2 == 1, "block_conv_taps must be odd")
         require(self.waveform_method in (NEURAL, SOURCE_FILTER),

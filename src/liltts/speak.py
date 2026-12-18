@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from .network import SPEED_RANGE, TooManyFrames
-from .text import MARK, UnreadableText, Phonemes, phonemize
+from .text import MARK, UnreadableText, Phonemes, phonemize, phonemize_with_focus
 
 PEAK = 0.99
 BROWSER_MARGIN = 12     # the browser client keeps this many symbols below the limit; both must cut alike
@@ -42,10 +42,46 @@ def _style_id(model, style, voice):
     return names.index(style) + 1
 
 
+def parse_style(style):
+    """Accept a single style name, a ``{name: weight}`` mapping, or a comma-separated
+    ``"angry:0.9,whispers:0.9"`` specification."""
+    if style is None or isinstance(style, dict):
+        return style
+    if isinstance(style, str) and (":" in style or "," in style):
+        weights = {}
+        for part in style.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if ":" in part:
+                name, raw = part.split(":", 1)
+                weights[name.strip()] = float(raw.strip())
+            else:
+                weights[part] = 1.0
+        return weights if weights else None
+    return style
+
+
+def _style_tensor(model, style, voice, device):
+    style = parse_style(style)
+    if style is None:
+        return None
+    if isinstance(style, dict):
+        weights = torch.zeros(1, len(model.config.style_names) + 1, dtype=torch.float32, device=device)
+        for name, weight in style.items():
+            if not weight:
+                continue
+            weights[0, _style_id(model, name, voice)] += float(weight)
+        return weights
+    return torch.tensor([_style_id(model, style, voice)], dtype=torch.long, device=device)
+
+
 def synthesize(model, phonemes: Phonemes, voice, style=None, style_strength=1.0, speed=1.0, pitch_shift=0.0,
-               pitch_range=1.0, focus=None, voiced_vowels=True, seed=0):
+               pitch_range=1.0, focus=None, voiced_vowels=True, seed=0, focus_strength=1.0):
     """One utterance from phonemised text -> (float32 samples, Diagnostics).
 
+    ``style`` may be a style name, a ``{name: weight}`` dict (negative weights allowed),
+    or a string such as ``"angry:0.9,whispers:0.9"``.
     ``speed`` is one number, or a sequence with a factor for every symbol of ``phonemes``.
     """
     device = next(model.parameters()).device
@@ -60,20 +96,26 @@ def synthesize(model, phonemes: Phonemes, voice, style=None, style_strength=1.0,
     waveform, sample_counts, diagnostics = model(
         batch_of_one(phonemes.ids), batch_of_one(phonemes.stress), batch_of_one(len(phonemes)),
         batch_of_one(_voice_id(model, voice)),
-        style=None if style is None else batch_of_one(_style_id(model, style, voice)),
+        style=_style_tensor(model, style, voice, device),
         style_strength=style_strength, speed=speed, pitch_shift=pitch_shift, pitch_range=pitch_range,
-        focus=None if focus is None else batch_of_one(list(focus)), voiced_vowels=voiced_vowels, seed=seed)
+        focus=None if focus is None else batch_of_one(list(focus)), voiced_vowels=voiced_vowels, seed=seed,
+        focus_strength=focus_strength)
     if not bool(torch.isfinite(waveform).all()):
         raise RuntimeError("the model produced samples that are not finite")
     return waveform[0, :int(sample_counts[0])].float().cpu().numpy(), diagnostics
 
 
-def synthesize_text(model, text, voice, auto_stress=None, **controls):
-    """A short text as ONE utterance (no splitting, no peak limit) -> (samples, Diagnostics, Phonemes)."""
-    phonemes = phonemize(text, auto_stress)
+def synthesize_text(model, text, voice, auto_stress=None, focus=None, focus_strength=None, **controls):
+    """A short text as ONE utterance (no splitting, no peak limit) -> (samples, Diagnostics, Phonemes).
+
+    Words wrapped in ``*word*`` override automatic logical stress when ``focus`` is not given.
+    """
+    phonemes, parsed_focus = phonemize_with_focus(text, auto_stress)
     if len(phonemes) > model.config.symbol_limit:
         raise ValueError(f"{len(phonemes)} symbols in one utterance, the limit is {model.config.symbol_limit}")
-    return synthesize(model, phonemes, voice, **controls) + (phonemes,)
+    eff_focus = (parsed_focus if model.has_focus else None) if focus is None else focus
+    eff_fs = (1.5 if parsed_focus is not None else 1.0) if focus_strength is None else float(focus_strength)
+    return synthesize(model, phonemes, voice, focus=eff_focus, focus_strength=eff_fs, **controls) + (phonemes,)
 
 
 # --- text of any length ---------------------------------------------------------------------
@@ -176,12 +218,13 @@ def read_speed_tags(text):
     return "".join(plain), changes
 
 
-def speak(model, text, voice, peak=PEAK, auto_stress=None, seed=0, speed=1.0, **controls):
+def speak(model, text, voice, peak=PEAK, auto_stress=None, seed=0, speed=1.0, focus_strength=None, **controls):
     """Text of any length -> (float32 samples, the list of Phonemes spoken).
 
     ``peak=None`` returns the audio as the model made it. ``controls`` are those of ``synthesize``.
-    The text may carry speed tags, ``[speed=0.8]slower words[/speed]``: a tag's factor multiplies
-    ``speed`` for the words it encloses, across sentence ends too.
+    The text may carry speed tags, ``[speed=0.8]slower words[/speed]`` (a tag's factor multiplies
+    ``speed`` for the words it encloses, across sentence ends too) and ``*word*`` logical-stress
+    markers (when the model has a focus stage).
     """
     cap = model.config.symbol_limit - BROWSER_MARGIN
     waves, spoken = [], []
@@ -202,7 +245,7 @@ def speak(model, text, voice, peak=PEAK, auto_stress=None, seed=0, speed=1.0, **
     def say(piece, first):
         with_marks, factor, later = marked(piece, first) if changes else (piece, 1.0, [])
         try:
-            phonemes = phonemize(with_marks, auto_stress)
+            phonemes, parsed_focus = phonemize_with_focus(with_marks, auto_stress)
         except UnreadableText:
             return
         if len(phonemes) <= cap:
@@ -212,7 +255,11 @@ def speak(model, text, voice, peak=PEAK, auto_stress=None, seed=0, speed=1.0, **
                 for factor, start, stop in zip([factor] + later, steps, steps[1:]):
                     rate.extend([min(max(speed * factor, SPEED_RANGE[0]), SPEED_RANGE[1])] * (stop - start))
             try:
-                wave, _ = synthesize(model, phonemes, voice, seed=seed + len(spoken), speed=rate, **controls)
+                eff_focus = parsed_focus if (model.has_focus and "focus" not in controls) else controls.get("focus")
+                eff_fs = (1.5 if parsed_focus is not None else 1.0) if focus_strength is None else float(focus_strength)
+                call_controls = {k: v for k, v in controls.items() if k != "focus"}
+                wave, _ = synthesize(model, phonemes, voice, seed=seed + len(spoken), speed=rate,
+                                     focus=eff_focus, focus_strength=eff_fs, **call_controls)
             except TooManyFrames:
                 pass
             else:
