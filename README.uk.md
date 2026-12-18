@@ -319,6 +319,21 @@ scripts/train_emotion.sh runs/emotion data/emotion 208000 --start-from runs/base
 VOCODER=runs/vocoder-384x8/vocoder-1000000.pt CRITICS=runs/vocoder-384x8/last.pt \
     bash scripts/two_voices/run_v2.sh
 
+# Окремі кроки генератора та фокусу для v2:
+python scripts/train_focus_scorer.py runs/two-v2/acoustic/inference.pt data/text_focus_uk.jsonl \
+    --output runs/two-v2/acoustic/inference-focus.pt --epochs 15
+python scripts/train_mel_head.py runs/two-v2/acoustic/inference-focus.pt data/two runs/two-v2/head \
+    --head 256x4 --vocoder runs/vocoder-384x8/vocoder-1000000.pt --head-prosody own --steps 15000 --bf16
+python scripts/train_flow_head.py runs/two-v2/acoustic/inference-focus.pt data/two runs/two-v2/flow \
+    --mu runs/two-v2/head/head.pt --small --head-prosody own --steps 40000 --bf16
+python scripts/finetune_generator.py runs/two-v2/acoustic/inference-focus.pt data/two runs/two-v2/vocoder_gan \
+    --flow runs/two-v2/flow/flow.pt --flow-steps 10 --vocoder 384x8 \
+    --vocoder-init runs/vocoder-384x8/vocoder-1000000.pt --critics runs/vocoder-384x8/last.pt \
+    --head-prosody own --mrd 0.5 --ssim 0 --gvar 0 --lr 1e-4 --steps 15000 --bf16
+python scripts/attach_generator.py --model runs/two-v2/acoustic/inference-focus.pt \
+    --flow runs/two-v2/flow/flow.pt --vocoder runs/two-v2/vocoder_gan/vocoder.pt \
+    --output runs/two-v2/inference.pt
+
 # Попередній ланцюжок v1 від базової моделі (по етапах або одразу):
 bash scripts/two_voices/run.sh data        # дані кожного голосу, потім одна тека
 bash scripts/two_voices/run.sh acoustic    # обидва голоси від бази
@@ -328,8 +343,9 @@ bash scripts/two_voices/run.sh sums        # sha256 входів і резуль
 bash scripts/two_voices/run.sh all
 ```
 
-Окремі кроки (`train_mel_head.py`, `finetune_generator.py`, `attach_generator.py`) і менші
-інструменти описані в [англійському README](README.md#generator-stage-and-the-two-voice-chain).
+Докладний опис кроків v1/v2 (`train_focus_scorer.py`, `train_mel_head.py`, `train_flow_head.py`,
+`finetune_generator.py`, `attach_generator.py`) і менших інструментів — в
+[англійському README](README.md#generator-stage-and-the-two-voice-chain).
 
 ## Тести
 
